@@ -1,0 +1,2426 @@
+From: kiran-embedded <kiran-embedded@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:45:00 +0530
+Subject: [PATCH] cpuidle: add Nap v0.7.1-aether-int governor for ARM64 4.14
+
+Backport and optimize Masahito Suzuki's Nap (Neural Adaptive Predictor)
+cpuidle governor for ARM64 Linux 4.14 kernels.
+
+Key changes over the upstream x86-64 v0.5.0/v0.7.0 ports:
+- Add pure-integer Q16.16 path (nap_int.c) so Nap runs natively when
+  may_use_simd() returns false with IRQs disabled on ARM64 4.14.
+- Add v0.7-style cost mode (16-bin surprise-wakeup histogram and
+  per-state overshoot penalty EMA) with runtime power profiles
+  (powersave / balanced / performance / custom).
+- Skip unused NN feature extraction, forward pass, backprop, and floor
+  histogram decay in cost mode; route cost mode directly to
+  nap_int_select() without touching kernel_neon_begin()/end().
+- Replace per-bin 64-bit divisions with a precomputed reciprocal
+  (inv_total = floor(2^32 / total_mass), total_mass floored at 2) and
+  factor expected energy into a single O(max_bin) pass.
+- Replace power-of-2 divides (/ 128) with shifts (>> 7), cancel
+  NAP_BASE_PWR / 1000 exactly in wait_cost, and cache Q16.16 sysfs
+  tunables on write.
+- Use symmetric round-to-nearest q16_mul_round() in survival-mode SGD
+  to eliminate negative floor-shift weight drift.
+- Track active CPU count via atomic_t nap_enabled_cpus so single-CPU
+  hotplug offline does not clear nap_cached_drv for online CPUs.
+- Guard survival-mode backprop on mode switch with int_nn_valid.
+- Pass sleep_length_ns into nap_fpu_select() once instead of calling
+  tick_nohz_get_sleep_length() twice.
+
+Tested on Redmi Note 10 (mojito/sunny, SM6150, Linux 4.14.357, clang 23.1.7).
+
+Original author: Masahito Suzuki <https://github.com/firelzrd/nap>
+Signed-off-by: kiran-embedded <kiran-embedded@users.noreply.github.com>
+---
+diff --git a/drivers/cpuidle/Kconfig b/drivers/cpuidle/Kconfig
+--- a/drivers/cpuidle/Kconfig
++++ b/drivers/cpuidle/Kconfig
+@@ -23,6 +23,16 @@
+ config CPU_IDLE_GOV_MENU
+ 	bool "Menu governor (for tickless system)"
+ 
++config CPU_IDLE_GOV_NAP
++	bool "Neural Adaptive Predictor (NAP) governor"
++	depends on ARM64
++	default n
++	help
++	  A machine-learning-based cpuidle governor that uses a small
++	  neural network (MLP 8->8 + ordinal survival head) to predict the
++	  optimal idle state. This port is a scalar C + NEON implementation
++	  for ARM64.
++
+ config DT_IDLE_STATES
+ 	bool
+ 
+diff --git a/drivers/cpuidle/governors/Makefile b/drivers/cpuidle/governors/Makefile
+--- a/drivers/cpuidle/governors/Makefile
++++ b/drivers/cpuidle/governors/Makefile
+@@ -4,3 +4,4 @@
+ 
+ obj-$(CONFIG_CPU_IDLE_GOV_LADDER) += ladder.o
+ obj-$(CONFIG_CPU_IDLE_GOV_MENU) += menu.o
++obj-$(CONFIG_CPU_IDLE_GOV_NAP) += nap/
+diff --git a/drivers/cpuidle/governors/nap/Makefile b/drivers/cpuidle/governors/nap/Makefile
+new file mode 100644
+--- /dev/null
++++ b/drivers/cpuidle/governors/nap/Makefile
+@@ -0,0 +1,23 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# Makefile for the NAP cpuidle governor
++#
++
++obj-$(CONFIG_CPU_IDLE_GOV_NAP) += cpuidle_gov_nap.o
++
++ccflags-y += -O2
++
++cpuidle_gov_nap-y := nap.o nap_fpu.o nap_nn_sclr.o nap_int.o
++
++# The kernel builds with -mgeneral-regs-only on arm64, which forbids the
++# compiler from using the FP/SIMD register file.  Files that perform
++# floating-point / NEON work must have that flag removed so the hardware
++# floating-point instructions are available (see lib/raid6/Makefile).
++#
++# CRITICAL: nap.o is intentionally compiled with NORMAL kernel flags
++# (no FPU).  All floating-point code lives in nap_fpu.o and nap_nn_sclr.o,
++# which are only invoked from within kernel_neon_begin()/kernel_neon_end()
++# blocks in nap_select().  This keeps governor callbacks (nap_select,
++# nap_reflect, etc.) free of FP instruction emission.
++CFLAGS_REMOVE_nap_fpu.o     += -mgeneral-regs-only
++CFLAGS_REMOVE_nap_nn_sclr.o += -mgeneral-regs-only
+diff --git a/drivers/cpuidle/governors/nap/nap.h b/drivers/cpuidle/governors/nap/nap.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/cpuidle/governors/nap/nap.h
+@@ -0,0 +1,286 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef NAP_H
++#define NAP_H
++
++#include <linux/cpuidle.h>
++#include <linux/cpu.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/pm_qos.h>
++
++#define NAP_Q16_SHIFT	16
++#define NAP_Q16_ONE	(1 << NAP_Q16_SHIFT)
++
++static inline s32 nap_millths_to_q16(unsigned int m)
++{
++	return (s32)div_u64(((u64)m << NAP_Q16_SHIFT) + 500u, 1000u);
++}
++
++/* ================================================================
++ * Neural network dimensions
++ * ================================================================ */
++
++#define NAP_INPUT_SIZE    8
++#define NAP_HIDDEN_SIZE   8
++#define NAP_NUM_CUTS      (CPUIDLE_STATE_MAX - 1)
++
++/*
++ * Neural network weights for an 8-input MLP with an ordinal survival head.
++ *
++ * The trunk maps input[8] → hidden[8] (ReLU), feeding a shared linear score
++ *   s = w_out . hidden + b_out
++ * which is the input to a proportional-odds ordinal head. For each idle-state
++ * boundary k the predicted survival probability that the upcoming idle reaches
++ * that state's target_residency is
++ *   q_k = sigmoid(s - thr_ord[k-1]).
++ * With ordered thresholds this represents the idle-duration distribution at
++ * exactly the points the decision needs (the sufficient statistic), rather
++ * than a single point estimate. The decision layer compares q_k against a
++ * calibrated confidence level (see nap_fpu_select()).
++ *
++ * Column-major storage: w_h1[j][i] = weight from input j to hidden neuron i.
++ * This layout was originally chosen for SIMD column-wise matrix-vector
++ * products; the scalar ARM64 port keeps it for bit-identical behaviour.
++ *
++ * thr_ord is appended after the SIMD-accessed fields so their offsets are
++ * unchanged.
++ */
++struct nap_weights {
++	/* Hidden layer: input[8] → hidden[8] */
++	float w_h1[NAP_INPUT_SIZE][NAP_HIDDEN_SIZE];  /* 64 params */
++	float b_h1[NAP_HIDDEN_SIZE];                   /* 8 params  */
++	/* Shared score head: hidden[8] → scalar s */
++	float w_out[NAP_HIDDEN_SIZE];                  /* 8 params  */
++	float b_out;                                   /* 1 param   */
++	/* Ordinal survival head: one ordered threshold per state boundary */
++	float thr_ord[NAP_NUM_CUTS];
++} __aligned(32);
++
++struct nap_cpu_data;
++
++/* Scalar (ARM64 NEON-safe) forward pass and online learning */
++void nap_nn_forward_sclr(const float *input, float *output,
++			 float *hidden_save, const struct nap_weights *w);
++void nap_nn_learn_sclr(struct nap_cpu_data *d);
++
++/* ================================================================
++ * Scalar clamp helper (used by nap_fpu.c and nap_nn_sclr.c)
++ * ================================================================ */
++
++static inline float fclampf(float v, float lo, float hi)
++{
++	if (v < lo) return lo;
++	if (v > hi) return hi;
++	return v;
++}
++
++/* ================================================================
++ * 4.14 compatibility layer
++ *
++ * - exit_latency / target_residency are in microseconds, not ns
++ * - dev->last_residency is in microseconds, not ns
++ * - no poll_limit_ns mechanism and no POLL state on arm64
++ * - no cpuidle_governor_latency_req(); 4.14 uses the menu-governor
++ *   pm_qos pattern (us, with a default meaning "unconstrained")
++ * ================================================================ */
++
++#define PM_QOS_LATENCY_ANY_NS ((s64)PM_QOS_LATENCY_ANY * NSEC_PER_USEC)
++
++static inline s64 nap_state_exit_latency_ns(const struct cpuidle_state *s)
++{
++	return (s64)s->exit_latency * NSEC_PER_USEC;
++}
++
++static inline u64 nap_state_target_residency_ns(const struct cpuidle_state *s)
++{
++	u32 res_us = s->target_residency ? s->target_residency : (s->exit_latency * 2);
++
++	return (u64)res_us * NSEC_PER_USEC;
++}
++
++/* Effective latency requirement for @cpu, in ns (never below late-state
++ * filtering; a 4.14 default constraint means "unconstrained"). */
++static inline s64 nap_latency_req(unsigned int cpu)
++{
++	struct device *device = get_cpu_device(cpu);
++	int latency_req = pm_qos_request(PM_QOS_CPU_DMA_LATENCY);
++	int resume_latency = device ? dev_pm_qos_raw_read_value(device) : 0;
++
++	if (resume_latency && resume_latency < latency_req)
++		latency_req = resume_latency;
++
++	if (latency_req >= PM_QOS_CPU_DMA_LAT_DEFAULT_VALUE)
++		return PM_QOS_LATENCY_ANY_NS;
++
++	return (s64)latency_req * NSEC_PER_USEC;
++}
++
++/* ================================================================
++ * Feature extraction
++ * ================================================================ */
++
++#define NAP_HISTORY_SIZE     8
++#define NAP_COST_BINS        16
++
++/* Governor decision mode (runtime switchable via /sys/devices/system/cpu/nap/mode) */
++enum nap_gov_mode {
++	NAP_MODE_SURVIVAL = 0,	/* Original v0.5.0 ordinal survival decision */
++	NAP_MODE_COST     = 1,	/* v0.7-inspired energy vs. latency cost model */
++};
++
++/* Upstream v0.7.0 power profiles (latency weight in milli-units) */
++enum nap_power_profile {
++	NAP_PROFILE_BALANCED    = 0,	/* 3000  (3.000) */
++	NAP_PROFILE_PERFORMANCE = 1,	/* 57143 (57.143) */
++	NAP_PROFILE_POWERSAVE   = 2,	/* 2143  (2.143) */
++	NAP_PROFILE_CUSTOM      = 3,
++};
++
++#define NAP_WEIGHT_BALANCED_MILLI     3000u
++#define NAP_WEIGHT_PERFORMANCE_MILLI  57143u
++#define NAP_WEIGHT_POWERSAVE_MILLI    2143u
++
++/* Refresh interval for the cached minimum-valid-state lookup.  HZ
++ * jiffies (1 s) bounds staleness from sysfs/runtime state-disable
++ * events; PM QoS latency changes are detected immediately via the
++ * cached latency_req comparison.
++ */
++#define NAP_MIN_STATE_REFRESH_JIFFIES  HZ
++
++struct nap_stats {
++	u64 total_selects;
++	u64 total_residency_ns;
++	u64 overshoot_count;
++	u64 learn_count;
++	u64 cost_selects;
++	u64 survival_selects;
++	u64 surprise_wakeups;
++	u64 timer_wakeups;
++};
++
++struct nap_cpu_data {
++	/* Ring buffer */
++	u64   history[NAP_HISTORY_SIZE];
++	float log_history[NAP_HISTORY_SIZE];
++	int   hist_idx;
++	int   hist_count;
++
++	/* External signal tracking */
++	u64     prev_idle_exit;
++	s64     last_predicted_ns;
++	s64     last_prediction_error;
++
++	/* Short-circuit fast path */
++	bool short_circuited;			/* set in select, read in reflect */
++	int  cached_min_state;			/* cached shallowest valid state */
++	s64  cached_min_state_latency;		/* latency_req when cache populated */
++	unsigned long cached_min_state_jiffies;	/* jiffies when cache populated */
++
++	/* Jiffies-based learning rate floor */
++	unsigned long last_learn_jiffies;
++	unsigned int  learn_jiffies_min;	/* 0 = disabled */
++
++	/* select/reflect handoff */
++	int   last_selected_idx;
++
++	/* Shared ordinal score s (≈ log2 of the predicted idle duration in ns).
++	 * Survival at boundary k is sigmoid(s - thr_ord[k-1]).
++	 */
++	float nn_output;
++
++	/*
++	 * hidden_out[], features_f32[] are written via scalar stores in
++	 * nap_nn_forward_sclr() / nap_extract_features().  Aligned to 32
++	 * bytes to preserve struct layout compat with the upstream port
++	 * and keep the memory footprint identical.
++	 */
++	float hidden_out[NAP_HIDDEN_SIZE] __aligned(32);
++	float features_f32[NAP_INPUT_SIZE] __aligned(32);
++
++	/* Backprop scratch */
++	float learn_d_out;	/* score gradient g = sum_k (q_k - y_k) */
++	float learn_lr;		/* effective learning rate (symmetric) */
++	float learn_d_hid[NAP_HIDDEN_SIZE] __aligned(32);
++
++	/* Precomputed per-state log2 thresholds.
++	 * log2_tres[i] = log2(target_residency_ns) (ordinal thresholds, timer clamp)
++	 */
++	float log2_tres[CPUIDLE_STATE_MAX];
++
++	/* Decayed per-bin idle histogram: robustness-floor survival estimate */
++	float bin_count[CPUIDLE_STATE_MAX];
++
++	/* Deferred learning data */
++	bool  needs_learn;
++	bool  have_sample;	/* a fresh residency awaits per-idle processing */
++	u64   learn_actual_ns;
++
++	/* Single network: 8→8 trunk + ordinal survival head */
++	struct nap_weights weights;
++	struct nap_weights *active_w;	/* always &weights; consumed by forward/learn */
++
++	/* Online learning */
++	unsigned int learning_rate_millths;
++	unsigned int max_grad_norm_millths;
++	unsigned int conf_millths;	/* decision confidence level (500 = 0.5) */
++	int   learn_interval;
++	int   learn_counter;
++	bool reset_pending;		/* set by sysfs, consumed by nap_select */
++
++	/* Pure integer Q16.16 fixed-point NN state (used when may_use_simd() is false) */
++	s32 int_log_history[NAP_HISTORY_SIZE];
++	s32 int_log2_tres[CPUIDLE_STATE_MAX];
++	s32 int_bin_count[CPUIDLE_STATE_MAX];
++	s32 int_hidden_out[NAP_HIDDEN_SIZE];
++	s32 int_features[NAP_INPUT_SIZE];
++	s32 int_nn_output;
++	s32 int_w_h1[NAP_INPUT_SIZE][NAP_HIDDEN_SIZE];
++	s32 int_b_h1[NAP_HIDDEN_SIZE];
++	s32 int_w_out[NAP_HIDDEN_SIZE];
++	s32 int_b_out;
++	s32 int_thr_ord[NAP_NUM_CUTS];
++	bool int_initialized;
++	bool int_nn_valid;			/* true after survival NN forward pass */
++	s32  cached_lr_q16;			/* precomputed Q16.16 learning rate */
++	s32  cached_clamp_q16;			/* precomputed Q16.16 grad clamp */
++	s32  cached_conf_q16;			/* precomputed Q16.16 survival conf */
++
++	/* v0.7-inspired cost model & surprise-wakeup hazard state (integer only) */
++	u8  gov_mode;				/* enum nap_gov_mode */
++	u8  power_profile;			/* enum nap_power_profile */
++	unsigned int latency_weight_milli;	/* weight of 1 us delay vs energy scale */
++	u32 int_state_pwr[CPUIDLE_STATE_MAX];	/* relative power (state 0 = 1000) */
++	u32 int_state_entry_e[CPUIDLE_STATE_MAX]; /* entry/exit energy cost */
++	u32 int_state_exit_us[CPUIDLE_STATE_MAX]; /* driver exit latency (us) */
++	u32 int_lat_penalty_q8[CPUIDLE_STATE_MAX]; /* learned overshoot penalty (Q8 us) */
++	u32 int_surprise_hist[NAP_COST_BINS];	/* decayed surprise-wakeup histogram (Q8) */
++	u32 int_surprise_total;			/* sum of int_surprise_hist */
++	u32 int_surprise_inv_total;		/* floor(2^32 / (total + prior_sum)) */
++	u64 last_sleep_length_ns;		/* timer horizon at last select */
++
++	/* sysfs statistics */
++	struct nap_stats stats;
++};
++
++DECLARE_PER_CPU(struct nap_cpu_data, nap_data);
++
++/* FPU/NEON entry point (nap_fpu.c) — call only within
++ * kernel_neon_begin()/kernel_neon_end() */
++int nap_fpu_select(struct cpuidle_driver *drv,
++		   struct cpuidle_device *dev,
++		   struct nap_cpu_data *d,
++		   u64 sleep_length_ns,
++		   s64 latency_req);
++
++/* Pure integer Q16.16 entry point (nap_int.c) — safe with IRQs disabled */
++int nap_int_select(struct cpuidle_driver *drv,
++		   struct cpuidle_device *dev,
++		   struct nap_cpu_data *d,
++		   u64 sleep_length_ns,
++		   s64 latency_req);
++
++/* sysfs interface */
++int  nap_sysfs_init(void);
++void nap_sysfs_exit(void);
++
++#endif /* NAP_H */
+diff --git a/drivers/cpuidle/governors/nap/nap.c b/drivers/cpuidle/governors/nap/nap.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/cpuidle/governors/nap/nap.c
+@@ -0,0 +1,728 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * nap.c — Neural Adaptive Predictor cpuidle governor
++ *
++ * A machine-learning-based cpuidle governor that uses a small MLP trunk and an
++ * ordinal survival head to predict, per idle-state boundary, the probability
++ * that the upcoming idle reaches that state's target_residency.  The decision
++ * layer picks the deepest feasible state whose calibrated survival meets a
++ * confidence level.  Weights are Xavier-initialized at boot, then refined via
++ * online learning (deferred backpropagation with SGD).
++ *
++ * IMPORTANT: This file is compiled WITHOUT FPU flags (normal kernel
++ * compilation, still -mgeneral-regs-only).  All floating-point code lives in
++ * nap_fpu.c and nap_nn_sclr.c, which are compiled with the FPU restriction
++ * lifted and are only invoked from within kernel_neon_begin()/
++ * kernel_neon_end() blocks.  This separation ensures the compiler cannot emit
++ * FP instructions in governor callbacks (nap_select, nap_reflect, etc.),
++ * which would corrupt userspace FP register state.
++ */
++
++#include <linux/atomic.h>
++#include <linux/cpuidle.h>
++#include <linux/cpu.h>
++#include <linux/jiffies.h>
++#include <linux/kobject.h>
++#include <linux/math64.h>
++#include <linux/percpu.h>
++#include <linux/sched/clock.h>
++#include <linux/sysfs.h>
++#include <linux/string.h>
++#include <linux/tick.h>
++#include <asm/neon.h>
++#include <asm/simd.h>
++
++#include "nap.h"
++
++/**************************************************************
++ * Version Information:
++ */
++
++#define CPUIDLE_NAP_PROGNAME "Nap CPUIdle Governor"
++#define CPUIDLE_NAP_AUTHOR   "Masahito Suzuki"
++
++#define CPUIDLE_NAP_VERSION  "0.7.1-aether-int"
++
++/* Governor defaults */
++#define NAP_DEFAULT_LR_MILLTHS    1     /* 0.001 = 1 millths */
++#define NAP_DEFAULT_INTERVAL      16    /* learn every 16 reflects */
++#define NAP_DEFAULT_CLAMP_MILLTHS 1000  /* 1.0 = 1000 millths */
++#define NAP_DEFAULT_CONF_MILLTHS  500   /* 0.5 = balanced survival confidence */
++
++/* Residency threshold (see 6.18 governors/gov.h) */
++#define RESIDENCY_THRESHOLD_NS (15 * NSEC_PER_USEC)
++
++/* ================================================================
++ * Per-CPU data
++ * ================================================================ */
++
++DEFINE_PER_CPU(struct nap_cpu_data, nap_data);
++static struct cpuidle_driver *nap_cached_drv;
++static atomic_t nap_enabled_cpus = ATOMIC_INIT(0);
++
++/* ================================================================
++ * Reflect-time updates (integer-only, no FPU needed)
++ * ================================================================ */
++
++static void nap_history_update(struct nap_cpu_data *d, u64 measured_ns)
++{
++	d->history[d->hist_idx] = measured_ns;
++	d->hist_idx = (d->hist_idx + 1) % NAP_HISTORY_SIZE;
++	if (d->hist_count < NAP_HISTORY_SIZE)
++		d->hist_count++;
++}
++
++static void nap_update_external_signals(struct nap_cpu_data *d)
++{
++	d->prev_idle_exit = local_clock();
++}
++
++/* ================================================================
++ * Governor callbacks
++ * ================================================================ */
++
++static int nap_fallback_heuristic(struct cpuidle_driver *drv,
++				  struct cpuidle_device *dev)
++{
++	s64 latency_req = nap_latency_req(dev->cpu);
++	ktime_t delta_tick;
++	u64 sleep_length_ns;
++	int i;
++
++	sleep_length_ns = ktime_to_ns(tick_nohz_get_sleep_length(&delta_tick));
++
++	for (i = drv->state_count - 1; i > 0; i--) {
++		if (dev->states_usage[i].disable)
++			continue;
++		if (nap_state_exit_latency_ns(&drv->states[i]) > latency_req)
++			continue;
++		if (nap_state_target_residency_ns(&drv->states[i]) > sleep_length_ns)
++			continue;
++		return i;
++	}
++	return 0;
++}
++
++/*
++ * Return the shallowest enabled C-state that satisfies the current
++ * latency request, or 0 if none exists (the shallowest state is the
++ * only option on platforms without a POLL state).  Does not consult the NN.
++ */
++static int nap_find_min_valid_state(struct cpuidle_driver *drv,
++				    struct cpuidle_device *dev,
++				    s64 latency_req)
++{
++	int i;
++
++	for (i = 1; i < drv->state_count; i++) {
++		if (dev->states_usage[i].disable)
++			continue;
++		if (nap_state_exit_latency_ns(&drv->states[i]) > latency_req)
++			continue;
++		return i;
++	}
++	return 0;
++}
++
++/*
++ * Cached wrapper around nap_find_min_valid_state().  Invalidated when
++ * latency_req changes (immediate PM QoS propagation) or every
++ * NAP_MIN_STATE_REFRESH_JIFFIES (bounded staleness for rare sysfs /
++ * runtime-driver state-disable events).  Hot-path cost when valid:
++ * one s64 compare plus one time_after() check.
++ */
++static inline int nap_get_min_valid_state(struct nap_cpu_data *d,
++					  struct cpuidle_driver *drv,
++					  struct cpuidle_device *dev,
++					  s64 latency_req)
++{
++	if (unlikely(latency_req != d->cached_min_state_latency ||
++		     time_after(jiffies,
++				d->cached_min_state_jiffies +
++				NAP_MIN_STATE_REFRESH_JIFFIES))) {
++		d->cached_min_state = nap_find_min_valid_state(drv, dev,
++							       latency_req);
++		d->cached_min_state_latency = latency_req;
++		d->cached_min_state_jiffies = jiffies;
++	}
++	return d->cached_min_state;
++}
++
++static int nap_select(struct cpuidle_driver *drv,
++		      struct cpuidle_device *dev,
++		      bool *stop_tick)
++{
++	struct nap_cpu_data *d = this_cpu_ptr(&nap_data);
++	s64 latency_req;
++	ktime_t delta_tick;
++	u64 sleep_length_ns;
++	int idx, min_state;
++
++	if (unlikely(drv->state_count <= 1))
++		return 0;
++
++	latency_req = nap_latency_req(dev->cpu);
++	sleep_length_ns = ktime_to_ns(tick_nohz_get_sleep_length(&delta_tick));
++	min_state = nap_get_min_valid_state(d, drv, dev, latency_req);
++
++	/*
++	 * Fast path: when no C-state can amortize its target residency
++	 * within the predicted sleep length, the answer is deterministically
++	 * the shallowest state.  Skip NN inference and feature extraction
++	 * entirely; nap_reflect also skips the feedback path for
++	 * short-circuited events (see the short_circuited check there).
++	 */
++	if (min_state == 0 ||
++	    sleep_length_ns <
++	    nap_state_target_residency_ns(&drv->states[min_state])) {
++		*stop_tick = false;
++		d->last_selected_idx = 0;
++		d->short_circuited = true;
++		d->stats.total_selects++;
++		return 0;
++	}
++
++	d->short_circuited = false;
++
++	if (READ_ONCE(d->gov_mode) == NAP_MODE_COST) {
++		/*
++		 * Cost mode is pure integer with zero FPU/NEON dependency:
++		 * bypass kernel_neon_begin()/end() even if may_use_simd()
++		 * returns true.
++		 */
++		idx = nap_int_select(drv, dev, d, sleep_length_ns, latency_req);
++	} else if (likely(may_use_simd())) {
++		kernel_neon_begin();
++		idx = nap_fpu_select(drv, dev, d, sleep_length_ns, latency_req);
++		kernel_neon_end();
++	} else {
++		idx = nap_int_select(drv, dev, d, sleep_length_ns, latency_req);
++	}
++
++	if (idx < 0)
++		idx = nap_fallback_heuristic(drv, dev);
++
++	*stop_tick = (idx > 0 &&
++		      nap_state_target_residency_ns(&drv->states[idx]) >
++		      RESIDENCY_THRESHOLD_NS);
++
++	d->last_selected_idx = idx;
++	d->stats.total_selects++;
++
++	return idx;
++}
++
++static void nap_reflect(struct cpuidle_device *dev, int index)
++{
++	struct nap_cpu_data *d = this_cpu_ptr(&nap_data);
++	struct cpuidle_driver *drv = cpuidle_get_cpu_driver(dev);
++	u64 measured_ns = (u64)dev->last_residency * NSEC_PER_USEC;
++
++	if (unlikely(!drv))
++		return;
++
++	/*
++	 * Short-circuited fast path: the NN was not invoked for this idle, so
++	 * the residency is not part of its training distribution and must not
++	 * feed the floor histogram or the weight update.  Account only the
++	 * aggregate residency and return.
++	 */
++	if (d->short_circuited) {
++		d->stats.total_residency_ns += measured_ns;
++		return;
++	}
++
++	nap_history_update(d, measured_ns);
++
++	d->last_prediction_error = d->last_predicted_ns - (s64)measured_ns;
++	nap_update_external_signals(d);
++
++	/* Every idle provides a fresh residency for the floor and reliability EMAs */
++	d->learn_actual_ns = measured_ns;
++	d->have_sample = true;
++
++	/*
++	 * Throttle the expensive trunk/score weight update with a dual
++	 * gate: the per-N-reflect counter AND a jiffies floor.  The time
++	 * gate caps the learning rate on workloads with very rapid idle
++	 * bursts (e.g. cross-CPU ping-pong); learn_jiffies_min == 0
++	 * disables it and restores counter-only behavior.
++	 */
++	if (++d->learn_counter >= d->learn_interval &&
++	    time_after_eq(jiffies,
++			  d->last_learn_jiffies + d->learn_jiffies_min)) {
++		d->learn_counter = 0;
++		d->last_learn_jiffies = jiffies;
++		d->needs_learn = true;
++	}
++
++	d->stats.total_residency_ns += measured_ns;
++	if (index > 0 &&
++	    measured_ns < nap_state_target_residency_ns(&drv->states[index]))
++		d->stats.overshoot_count++;
++}
++
++static int nap_enable(struct cpuidle_driver *drv,
++		      struct cpuidle_device *dev)
++{
++	struct nap_cpu_data *d = per_cpu_ptr(&nap_data, dev->cpu);
++
++	memset(d, 0, sizeof(*d));
++
++	/*
++	 * Defer weight initialization to the first nap_select() FPU path
++	 * via reset_pending.  nap_enable() is called from cpuidle core
++	 * (cpuidle_enable_device) which may run on a different CPU than
++	 * dev->cpu during governor switch.  Deferring ensures FPU init
++	 * happens on the correct CPU in its own idle context.
++	 */
++	WRITE_ONCE(nap_cached_drv, drv);
++	atomic_inc(&nap_enabled_cpus);
++	d->learning_rate_millths  = NAP_DEFAULT_LR_MILLTHS;
++	d->learn_interval = NAP_DEFAULT_INTERVAL;
++	d->max_grad_norm_millths  = NAP_DEFAULT_CLAMP_MILLTHS;
++	d->conf_millths = NAP_DEFAULT_CONF_MILLTHS;
++	d->cached_lr_q16    = nap_millths_to_q16(NAP_DEFAULT_LR_MILLTHS);
++	d->cached_clamp_q16 = nap_millths_to_q16(NAP_DEFAULT_CLAMP_MILLTHS);
++	d->cached_conf_q16  = nap_millths_to_q16(NAP_DEFAULT_CONF_MILLTHS);
++	d->gov_mode = NAP_MODE_COST;
++	d->power_profile = NAP_PROFILE_BALANCED;
++	d->latency_weight_milli = NAP_WEIGHT_BALANCED_MILLI;
++	d->int_nn_valid = false;
++
++	/*
++	 * Force a first-call refresh of the min-valid-state cache:
++	 * cached_min_state_latency = S64_MIN guarantees the first
++	 * nap_select() comparison trips the invalidation branch.
++	 */
++	d->cached_min_state_latency = S64_MIN;
++	d->cached_min_state_jiffies = jiffies - NAP_MIN_STATE_REFRESH_JIFFIES;
++	d->learn_jiffies_min = 1;
++
++	d->reset_pending = true;
++
++	return 0;
++}
++
++static void nap_disable(struct cpuidle_driver *drv,
++			struct cpuidle_device *dev)
++{
++	/* Keep nap_cached_drv valid across single-CPU hotplug offline */
++	if (atomic_dec_and_test(&nap_enabled_cpus))
++		WRITE_ONCE(nap_cached_drv, NULL);
++}
++
++/* ================================================================
++ * sysfs interface  (/sys/devices/system/cpu/nap/)
++ * ================================================================ */
++
++static ssize_t stats_show(struct kobject *kobj,
++			  struct kobj_attribute *attr, char *buf)
++{
++	int cpu, len = 0;
++	u64 total_sel = 0, total_res = 0, total_under = 0, total_learn = 0;
++	u64 total_cost = 0, total_surv = 0, total_surp = 0, total_tmr = 0;
++
++	for_each_online_cpu(cpu) {
++		struct nap_cpu_data *d = &per_cpu(nap_data, cpu);
++
++		total_sel   += d->stats.total_selects;
++		total_res   += d->stats.total_residency_ns;
++		total_under += d->stats.overshoot_count;
++		total_learn += d->stats.learn_count;
++		total_cost  += d->stats.cost_selects;
++		total_surv  += d->stats.survival_selects;
++		total_surp  += d->stats.surprise_wakeups;
++		total_tmr   += d->stats.timer_wakeups;
++	}
++
++	len += sysfs_emit_at(buf, len, "total_selects: %llu\n", total_sel);
++	len += sysfs_emit_at(buf, len, "cost_selects: %llu\n", total_cost);
++	len += sysfs_emit_at(buf, len, "survival_selects: %llu\n", total_surv);
++	len += sysfs_emit_at(buf, len, "surprise_wakeups: %llu\n", total_surp);
++	len += sysfs_emit_at(buf, len, "timer_wakeups: %llu\n", total_tmr);
++	len += sysfs_emit_at(buf, len, "total_residency_ms: %llu\n",
++			     div_u64(total_res, NSEC_PER_MSEC));
++	len += sysfs_emit_at(buf, len, "overshoot_count: %llu\n", total_under);
++	len += sysfs_emit_at(buf, len, "overshoot_rate_permil: %llu\n",
++			     total_sel ? div_u64(total_under * 1000, total_sel) : 0);
++	len += sysfs_emit_at(buf, len, "learn_count: %llu\n", total_learn);
++	return len;
++}
++
++static ssize_t learning_rate_show(struct kobject *kobj,
++				  struct kobj_attribute *attr, char *buf)
++{
++	int cpu;
++
++	cpu = cpumask_first(cpu_online_mask);
++	if (cpu >= nr_cpu_ids)
++		return sysfs_emit(buf, "0\n");
++	return sysfs_emit(buf, "%u\n",
++			  per_cpu(nap_data, cpu).learning_rate_millths);
++}
++
++static ssize_t learning_rate_store(struct kobject *kobj,
++				   struct kobj_attribute *attr,
++				   const char *buf, size_t count)
++{
++	unsigned int val;
++	int cpu;
++
++	if (kstrtouint(buf, 10, &val) || val == 0 || val > 100)
++		return -EINVAL;
++
++	for_each_online_cpu(cpu) {
++		struct nap_cpu_data *d = &per_cpu(nap_data, cpu);
++
++		WRITE_ONCE(d->learning_rate_millths, val);
++		WRITE_ONCE(d->cached_lr_q16, nap_millths_to_q16(val));
++	}
++
++	return count;
++}
++
++static ssize_t learn_interval_show(struct kobject *kobj,
++				   struct kobj_attribute *attr, char *buf)
++{
++	int cpu;
++
++	cpu = cpumask_first(cpu_online_mask);
++	if (cpu >= nr_cpu_ids)
++		return sysfs_emit(buf, "0\n");
++	return sysfs_emit(buf, "%d\n",
++			  per_cpu(nap_data, cpu).learn_interval);
++}
++
++static ssize_t learn_interval_store(struct kobject *kobj,
++				    struct kobj_attribute *attr,
++				    const char *buf, size_t count)
++{
++	unsigned int val;
++	int cpu;
++
++	if (kstrtouint(buf, 10, &val) || val == 0 || val > 10000)
++		return -EINVAL;
++
++	for_each_online_cpu(cpu)
++		WRITE_ONCE(per_cpu(nap_data, cpu).learn_interval, val);
++
++	return count;
++}
++
++static ssize_t reset_weights_store(struct kobject *kobj,
++				   struct kobj_attribute *attr,
++				   const char *buf, size_t count)
++{
++	cpumask_var_t mask;
++	int cpu;
++
++	if (!READ_ONCE(nap_cached_drv))
++		return -ENODEV;
++
++	/*
++	 * Set a per-CPU flag; each CPU will reinitialize its own weights
++	 * inside nap_select() within its own kernel_neon_begin/end context.
++	 * This avoids cross-CPU data races on the weight arrays.
++	 *
++	 * Accepts "all" to reset every online CPU, or a cpulist
++	 * (e.g. "0-3,5,7") to reset specific CPUs.
++	 */
++	if (sysfs_streq(buf, "all")) {
++		for_each_online_cpu(cpu)
++			WRITE_ONCE(per_cpu(nap_data, cpu).reset_pending, true);
++		pr_info("nap: weight reset scheduled for all CPUs\n");
++		return count;
++	}
++
++	if (!alloc_cpumask_var(&mask, GFP_KERNEL))
++		return -ENOMEM;
++
++	if (cpulist_parse(buf, mask)) {
++		free_cpumask_var(mask);
++		return -EINVAL;
++	}
++
++	for_each_cpu_and(cpu, mask, cpu_online_mask)
++		WRITE_ONCE(per_cpu(nap_data, cpu).reset_pending, true);
++
++	pr_info("nap: weight reset scheduled for CPUs %*pbl\n",
++		cpumask_pr_args(mask));
++	free_cpumask_var(mask);
++	return count;
++}
++
++static ssize_t reset_stats_store(struct kobject *kobj,
++				 struct kobj_attribute *attr,
++				 const char *buf, size_t count)
++{
++	int cpu;
++
++	for_each_online_cpu(cpu)
++		memset(&per_cpu(nap_data, cpu).stats, 0,
++		       sizeof(struct nap_stats));
++
++	return count;
++}
++
++/*
++ * confidence: decision confidence level in millths (1..999, default 500).
++ * Higher demands more certainty before entering a deeper state, biasing toward
++ * responsiveness (shallower); lower biases toward energy (deeper).  This is the
++ * single responsiveness dial and replaces the former overshoot_pctl target.
++ */
++static ssize_t confidence_show(struct kobject *kobj,
++			       struct kobj_attribute *attr, char *buf)
++{
++	int cpu;
++
++	cpu = cpumask_first(cpu_online_mask);
++	if (cpu >= nr_cpu_ids)
++		return sysfs_emit(buf, "0\n");
++	return sysfs_emit(buf, "%u\n",
++			  per_cpu(nap_data, cpu).conf_millths);
++}
++
++static ssize_t confidence_store(struct kobject *kobj,
++				struct kobj_attribute *attr,
++				const char *buf, size_t count)
++{
++	unsigned int val;
++	int cpu;
++
++	if (kstrtouint(buf, 10, &val) || val == 0 || val >= 1000)
++		return -EINVAL;
++
++	for_each_online_cpu(cpu) {
++		struct nap_cpu_data *d = &per_cpu(nap_data, cpu);
++
++		WRITE_ONCE(d->conf_millths, val);
++		WRITE_ONCE(d->cached_conf_q16, nap_millths_to_q16(val));
++	}
++
++	return count;
++}
++
++static ssize_t mode_show(struct kobject *kobj,
++			 struct kobj_attribute *attr, char *buf)
++{
++	int cpu = cpumask_first(cpu_online_mask);
++
++	if (cpu >= nr_cpu_ids)
++		return sysfs_emit(buf, "cost\n");
++	return sysfs_emit(buf, "%s\n",
++			  per_cpu(nap_data, cpu).gov_mode == NAP_MODE_COST
++			  ? "cost" : "survival");
++}
++
++static ssize_t mode_store(struct kobject *kobj,
++			  struct kobj_attribute *attr,
++			  const char *buf, size_t count)
++{
++	u8 new_mode;
++	int cpu;
++
++	if (sysfs_streq(buf, "cost"))
++		new_mode = NAP_MODE_COST;
++	else if (sysfs_streq(buf, "survival"))
++		new_mode = NAP_MODE_SURVIVAL;
++	else
++		return -EINVAL;
++
++	for_each_online_cpu(cpu)
++		WRITE_ONCE(per_cpu(nap_data, cpu).gov_mode, new_mode);
++
++	return count;
++}
++
++static ssize_t power_profile_show(struct kobject *kobj,
++				  struct kobj_attribute *attr, char *buf)
++{
++	int cpu = cpumask_first(cpu_online_mask);
++	const char *name = "balanced";
++
++	if (cpu < nr_cpu_ids) {
++		switch (per_cpu(nap_data, cpu).power_profile) {
++		case NAP_PROFILE_PERFORMANCE:
++			name = "performance";
++			break;
++		case NAP_PROFILE_POWERSAVE:
++			name = "powersave";
++			break;
++		case NAP_PROFILE_CUSTOM:
++			name = "custom";
++			break;
++		default:
++			name = "balanced";
++			break;
++		}
++	}
++	return sysfs_emit(buf, "%s\n", name);
++}
++
++static ssize_t power_profile_store(struct kobject *kobj,
++				   struct kobj_attribute *attr,
++				   const char *buf, size_t count)
++{
++	u8 prof;
++	unsigned int weight;
++	int cpu;
++
++	if (sysfs_streq(buf, "balanced")) {
++		prof = NAP_PROFILE_BALANCED;
++		weight = NAP_WEIGHT_BALANCED_MILLI;
++	} else if (sysfs_streq(buf, "performance")) {
++		prof = NAP_PROFILE_PERFORMANCE;
++		weight = NAP_WEIGHT_PERFORMANCE_MILLI;
++	} else if (sysfs_streq(buf, "powersave")) {
++		prof = NAP_PROFILE_POWERSAVE;
++		weight = NAP_WEIGHT_POWERSAVE_MILLI;
++	} else {
++		return -EINVAL;
++	}
++
++	for_each_online_cpu(cpu) {
++		WRITE_ONCE(per_cpu(nap_data, cpu).power_profile, prof);
++		WRITE_ONCE(per_cpu(nap_data, cpu).latency_weight_milli, weight);
++	}
++	return count;
++}
++
++static ssize_t latency_weight_milli_show(struct kobject *kobj,
++					 struct kobj_attribute *attr, char *buf)
++{
++	int cpu = cpumask_first(cpu_online_mask);
++
++	if (cpu >= nr_cpu_ids)
++		return sysfs_emit(buf, "0\n");
++	return sysfs_emit(buf, "%u\n",
++			  per_cpu(nap_data, cpu).latency_weight_milli);
++}
++
++static ssize_t latency_weight_milli_store(struct kobject *kobj,
++					  struct kobj_attribute *attr,
++					  const char *buf, size_t count)
++{
++	unsigned int val;
++	int cpu;
++
++	if (kstrtouint(buf, 10, &val) || val == 0 || val > 500000)
++		return -EINVAL;
++
++	for_each_online_cpu(cpu) {
++		WRITE_ONCE(per_cpu(nap_data, cpu).latency_weight_milli, val);
++		WRITE_ONCE(per_cpu(nap_data, cpu).power_profile, NAP_PROFILE_CUSTOM);
++	}
++	return count;
++}
++
++static ssize_t version_show(struct kobject *kobj,
++			    struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%s\n", CPUIDLE_NAP_VERSION);
++}
++
++static ssize_t simd_show(struct kobject *kobj,
++			 struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "int-q16+cost-v0.7.1\n");
++}
++
++static struct kobj_attribute version_attr              = __ATTR_RO(version);
++static struct kobj_attribute simd_attr                 = __ATTR_RO(simd);
++static struct kobj_attribute stats_attr                = __ATTR_RO(stats);
++static struct kobj_attribute mode_attr                 = __ATTR_RW(mode);
++static struct kobj_attribute power_profile_attr        = __ATTR_RW(power_profile);
++static struct kobj_attribute latency_weight_milli_attr = __ATTR_RW(latency_weight_milli);
++static struct kobj_attribute learning_rate_attr        = __ATTR_RW(learning_rate);
++static struct kobj_attribute learn_interval_attr       = __ATTR_RW(learn_interval);
++static struct kobj_attribute confidence_attr           = __ATTR_RW(confidence);
++static struct kobj_attribute reset_weights_attr        = __ATTR_WO(reset_weights);
++static struct kobj_attribute reset_stats_attr          = __ATTR_WO(reset_stats);
++
++static struct attribute *nap_attrs[] = {
++	&version_attr.attr,
++	&simd_attr.attr,
++	&stats_attr.attr,
++	&mode_attr.attr,
++	&power_profile_attr.attr,
++	&latency_weight_milli_attr.attr,
++	&learning_rate_attr.attr,
++	&learn_interval_attr.attr,
++	&confidence_attr.attr,
++	&reset_weights_attr.attr,
++	&reset_stats_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group nap_attr_group = {
++	.attrs = nap_attrs,
++};
++
++static struct kobject *cpuidle_kobj;
++
++int nap_sysfs_init(void)
++{
++	int ret;
++
++	/*
++	 * 4.14 has no bus_get_dev_root(); cpu_subsys.dev_root is populated
++	 * by subsys_system_register() in cpu_dev_init(), which runs well
++	 * before this postcore_initcall.
++	 */
++	cpuidle_kobj = kobject_create_and_add("nap",
++					      &cpu_subsys.dev_root->kobj);
++	if (!cpuidle_kobj)
++		return -ENOMEM;
++
++	ret = sysfs_create_group(cpuidle_kobj, &nap_attr_group);
++	if (ret) {
++		kobject_put(cpuidle_kobj);
++		cpuidle_kobj = NULL;
++	}
++	return ret;
++}
++
++void nap_sysfs_exit(void)
++{
++	if (cpuidle_kobj) {
++		sysfs_remove_group(cpuidle_kobj, &nap_attr_group);
++		kobject_put(cpuidle_kobj);
++		cpuidle_kobj = NULL;
++	}
++}
++
++/* ================================================================
++ * Governor registration
++ * ================================================================ */
++
++static struct cpuidle_governor nap_governor = {
++	.name    = "nap",
++	.rating  = 35,
++	.enable  = nap_enable,
++	.disable = nap_disable,
++	.select  = nap_select,
++	.reflect = nap_reflect,
++};
++
++static int __init nap_init(void)
++{
++	int ret;
++
++	ret = nap_sysfs_init();
++	if (ret)
++		pr_warn("nap: sysfs init failed: %d (continuing without sysfs)\n", ret);
++
++	ret = cpuidle_register_governor(&nap_governor);
++	if (ret) {
++		pr_err("nap: register_governor failed: %d\n", ret);
++		nap_sysfs_exit();
++		return ret;
++	}
++
++	pr_info("%s v%s by %s registered (rating=%u, scalar/NEON)\n",
++	       CPUIDLE_NAP_PROGNAME, CPUIDLE_NAP_VERSION,
++	       CPUIDLE_NAP_AUTHOR, nap_governor.rating);
++	return 0;
++}
++postcore_initcall(nap_init);
+diff --git a/drivers/cpuidle/governors/nap/nap_int.c b/drivers/cpuidle/governors/nap/nap_int.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/cpuidle/governors/nap/nap_int.c
+@@ -0,0 +1,718 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * nap_int.c — Pure integer Q16.16 fixed-point NN & ordinal survival head
++ *
++ * Compiled with standard kernel flags (-mgeneral-regs-only, zero FP/SIMD) so
++ * it can run safely inside cpuidle_select() even when IRQs are disabled and
++ * may_use_simd() returns false on ARM64 Linux 4.14.
++ */
++
++#include <linux/bitops.h>
++#include <linux/build_bug.h>
++#include <linux/cpuidle.h>
++#include <linux/math64.h>
++#include <linux/percpu.h>
++#include <linux/pm_qos.h>
++#include <linux/sched/clock.h>
++#include <linux/string.h>
++#include <linux/tick.h>
++
++#include "nap.h"
++
++#define NAP_FLOOR_WIN		128
++#define NAP_PRIOR_K		16
++#define NAP_PRNG_SEED		42u
++
++#define NAP_SURPRISE_DECAY_WIN	128u
++#define NAP_SURPRISE_PRIOR_Q8	(4u << 8)
++#define NAP_SURPRISE_PRIOR_TOT	(NAP_SURPRISE_PRIOR_Q8 * NAP_COST_BINS)
++#define NAP_BASE_PWR		1000u
++#define NAP_GOLD_BASE_PWR	1350u	/* Higher shallow-WFI leakage on Gold (cpu6..7) */
++#define NAP_MAX_HORIZON_US	1000000ULL /* 1s cap (matches upstream v0.7) to prevent u64 wrap */
++
++/* Logarithmic time bin upper edges (microseconds) for the cost model */
++static const u32 nap_cost_edge_us[NAP_COST_BINS] = {
++	16, 32, 64, 128, 256, 512, 1024, 2048,
++	4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288
++};
++
++static inline void nap_int_refresh_surp_inv(struct nap_cpu_data *d)
++{
++	u32 total_mass = d->int_surprise_total + NAP_SURPRISE_PRIOR_TOT;
++
++	/* Floor at 2 so (1ULL << 32) / total_mass always fits in u32 */
++	if (unlikely(total_mass < 2u))
++		total_mass = 2u;
++	d->int_surprise_inv_total = (u32)div_u64(1ULL << 32, total_mass);
++}
++
++static int nap_cost_bin(u64 us)
++{
++	int b;
++
++	for (b = 0; b < NAP_COST_BINS - 1; b++) {
++		if (us < nap_cost_edge_us[b])
++			return b;
++	}
++	return NAP_COST_BINS - 1;
++}
++
++static void nap_int_init_cost_tables(struct nap_cpu_data *d,
++				     struct cpuidle_driver *drv,
++				     struct cpuidle_device *dev)
++{
++	int i, n = drv->state_count;
++	bool use_drv_pwr = (n > 1 && drv->states[0].power_usage > 0);
++	bool is_gold = (dev && dev->cpu >= 6);
++	u32 base_pwr = is_gold ? NAP_GOLD_BASE_PWR : NAP_BASE_PWR;
++
++	/* Verify driver power_usage is strictly decreasing with depth */
++	if (use_drv_pwr) {
++		for (i = 1; i < n; i++) {
++			if (drv->states[i].power_usage <= 0 ||
++			    drv->states[i].power_usage >= drv->states[i - 1].power_usage) {
++				use_drv_pwr = false;
++				break;
++			}
++		}
++	}
++
++	for (i = 0; i < n; i++) {
++		u32 lat_us = drv->states[i].exit_latency;
++		u32 pwr;
++
++		if (use_drv_pwr) {
++			pwr = (u32)div_u64((u64)drv->states[i].power_usage * base_pwr,
++					   (u32)drv->states[0].power_usage);
++			if (pwr < 50u)
++				pwr = 50u;
++		} else {
++			/*
++			 * Synthesize monotonically decreasing relative power
++			 * when 4.14 ARM64 LPM drivers omit power_usage.
++			 * Gold cores (cpu6..7) carry higher shallow-WFI leakage
++			 * so they drop into deep rail-collapse slightly sooner
++			 * after bursts finish.
++			 */
++			if (i == 0)
++				pwr = base_pwr;
++			else
++				pwr = max_t(u32, 100u,
++					    div_u64((u64)d->int_state_pwr[i - 1] * 45u, 100u));
++		}
++
++		d->int_state_pwr[i] = pwr;
++		d->int_state_exit_us[i] = lat_us;
++		/* Entry/exit energy overhead scaled by driver exit latency */
++		d->int_state_entry_e[i] = (u32)min_t(u64,
++			(u64)pwr * max_t(u32, lat_us, 1u), (u64)U32_MAX);
++		d->int_lat_penalty_q8[i] = 0;
++	}
++
++	memset(d->int_surprise_hist, 0, sizeof(d->int_surprise_hist));
++	d->int_surprise_total = 0;
++	nap_int_refresh_surp_inv(d);
++}
++
++static void nap_int_update_surprise(struct nap_cpu_data *d,
++				    u64 measured_ns,
++				    u64 sleep_length_ns,
++				    int last_idx,
++				    struct cpuidle_driver *drv)
++{
++	int b;
++	u64 measured_us = div_u64(measured_ns, NSEC_PER_USEC);
++	bool is_surprise = (sleep_length_ns > 0 &&
++			    measured_ns < (sleep_length_ns - (sleep_length_ns >> 3)));
++
++	if (is_surprise) {
++		u32 total = 0;
++
++		BUILD_BUG_ON(NAP_SURPRISE_DECAY_WIN != 128u);
++		d->stats.surprise_wakeups++;
++		for (b = 0; b < NAP_COST_BINS; b++) {
++			d->int_surprise_hist[b] =
++				(d->int_surprise_hist[b] * (NAP_SURPRISE_DECAY_WIN - 1u)) >> 7;
++			total += d->int_surprise_hist[b];
++		}
++		b = nap_cost_bin(measured_us);
++		d->int_surprise_hist[b] += (1u << 8);
++		d->int_surprise_total = total + (1u << 8);
++		nap_int_refresh_surp_inv(d);
++	} else {
++		/*
++		 * Known timer woke us: do NOT pollute surprise arrival bins
++		 * (key v0.7 insight — counting timers as arrivals is the
++		 * largest prediction error).
++		 */
++		d->stats.timer_wakeups++;
++	}
++
++	/* Track per-state effective latency penalty on premature wakeups */
++	if (last_idx > 0 && last_idx < drv->state_count) {
++		u64 tres_ns = nap_state_target_residency_ns(&drv->states[last_idx]);
++		u32 pen = d->int_lat_penalty_q8[last_idx];
++
++		if (measured_ns < tres_ns) {
++			u32 bump = min_t(u32, d->int_state_exit_us[last_idx] << 5, 256u << 8);
++
++			pen = (pen * 31u + bump) >> 5;
++		} else {
++			pen = (pen * 63u) >> 6;
++		}
++		d->int_lat_penalty_q8[last_idx] = pen;
++	}
++}
++
++/*
++ * v0.7-inspired cost-based state selection (pure integer, zero FPU).
++ * Minimizes expected energy + weighted wakeup delay over surprise bins
++ * plus the known timer horizon T:
++ *
++ *   J(k) = sum_b q_b * (E(k, b) + lambda * X_eff(k)) + q_T * (E(k, T) + lambda * X_eff(k))
++ */
++static int nap_int_select_cost(struct cpuidle_driver *drv,
++			       struct cpuidle_device *dev,
++			       struct nap_cpu_data *d,
++			       u64 sleep_length_ns,
++			       s64 latency_req)
++{
++	u64 sleep_us = div_u64(sleep_length_ns, NSEC_PER_USEC);
++	u32 w_milli = READ_ONCE(d->latency_weight_milli);
++	u32 inv_total = d->int_surprise_inv_total;
++	u64 best_cost = U64_MAX;
++	u64 expected_sleep_q12 = 0;
++	u64 surv_sum = 0;
++	int best_idx = 0;
++	int b, k, max_bin;
++
++	BUILD_BUG_ON(NAP_BASE_PWR != 1000u);
++
++	if (unlikely(sleep_us == 0))
++		return 0;
++
++	/* Cap timer horizon at 1s so u64 energy multiplications can never wrap */
++	if (sleep_us > NAP_MAX_HORIZON_US)
++		sleep_us = NAP_MAX_HORIZON_US;
++
++	if (unlikely(!w_milli))
++		w_milli = NAP_WEIGHT_BALANCED_MILLI;
++
++	if (unlikely(!inv_total)) {
++		nap_int_refresh_surp_inv(d);
++		inv_total = d->int_surprise_inv_total;
++	}
++
++	max_bin = nap_cost_bin(sleep_us);
++
++	/*
++	 * Single O(max_bin) pass with zero divisions:
++	 *   E[min(X, T)]_Q12 = sum_{b<=max_bin} q_b * rep_b + q_T * T
++	 * Because entry_e and pwr depend only on k, the expected energy factors
++	 * cleanly as entry_e(k) + pwr(k) * E[min(X, T)], eliminating both the
++	 * per-bin divisions and the nested O(states * bins) loop.
++	 *
++	 * Proof of no overflow:
++	 *   mass <= 32768 + 1024 = 33792, inv_total <= 2^32 / 16384 = 262144
++	 *   q_b = (mass * inv_total) >> 20 <= 4096 (exact floor Q12 probability)
++	 *   sum(q_b) <= 4096, sleep_us <= 1e6 => expected_sleep_q12 <= 4.1e9
++	 *   pwr <= 1350 => pwr * expected_sleep_q12 <= 5.5e12 << U64_MAX.
++	 */
++	for (b = 0; b <= max_bin; b++) {
++		u32 mass = d->int_surprise_hist[b] + NAP_SURPRISE_PRIOR_Q8;
++		u32 qb = (u32)(((u64)mass * inv_total) >> 20);
++		u64 rep_us;
++
++		if (b == 0)
++			rep_us = min_t(u64, sleep_us, nap_cost_edge_us[0] >> 1);
++		else
++			rep_us = min_t(u64, sleep_us,
++				       ((u64)nap_cost_edge_us[b - 1] +
++					nap_cost_edge_us[b]) >> 1);
++
++		surv_sum += qb;
++		expected_sleep_q12 += (u64)qb * rep_us;
++	}
++
++	if (surv_sum < 4096u)
++		expected_sleep_q12 += (4096u - surv_sum) * sleep_us;
++
++	/* Evaluate expected cost J(k) for every feasible state */
++	for (k = 0; k < drv->state_count; k++) {
++		u64 lat_us_eff;
++		u64 wait_cost;
++		u64 expected_e;
++		u64 total_cost;
++
++		if (k > 0) {
++			if (dev->states_usage[k].disable)
++				continue;
++			if (nap_state_exit_latency_ns(&drv->states[k]) > latency_req)
++				continue;
++			if (sleep_length_ns <
++			    nap_state_target_residency_ns(&drv->states[k]))
++				continue;
++		}
++
++		lat_us_eff = (u64)d->int_state_exit_us[k] +
++			     (d->int_lat_penalty_q8[k] >> 8);
++		/* NAP_BASE_PWR == 1000u cancels the /1000 scale factor exactly */
++		wait_cost = (u64)w_milli * lat_us_eff;
++		expected_e = (u64)d->int_state_entry_e[k] +
++			     (((u64)d->int_state_pwr[k] * expected_sleep_q12 +
++			       2048ULL) >> 12);
++
++		total_cost = expected_e + wait_cost;
++		if (total_cost < best_cost) {
++			best_cost = total_cost;
++			best_idx = k;
++		}
++	}
++
++	return best_idx;
++}
++
++static inline s32 q16_mul(s32 a, s32 b)
++{
++	return (s32)(((s64)a * (s64)b) >> NAP_Q16_SHIFT);
++}
++
++/* Symmetric round-to-nearest Q16.16 multiply (eliminates floor-shift drift) */
++static inline s32 q16_mul_round(s32 a, s32 b)
++{
++	s64 prod = (s64)a * (s64)b;
++	const s64 half = 1LL << (NAP_Q16_SHIFT - 1);
++
++	if (prod >= 0)
++		return (s32)((prod + half) >> NAP_Q16_SHIFT);
++	return -(s32)(((-prod) + half) >> NAP_Q16_SHIFT);
++}
++
++static inline s32 q16_clamp(s32 v, s32 lo, s32 hi)
++{
++	if (v < lo)
++		return lo;
++	if (v > hi)
++		return hi;
++	return v;
++}
++
++static inline s32 q16_min(s32 a, s32 b)
++{
++	return a < b ? a : b;
++}
++
++static inline s32 q16_max(s32 a, s32 b)
++{
++	return a > b ? a : b;
++}
++
++/*
++ * Fast integer log2(x) in Q16.16 for x >= 1.
++ * Uses the same cubic polynomial on [1, 2) as fast_log2f().
++ */
++static s32 nap_int_log2(u64 x)
++{
++	int exp;
++	u32 m;
++	s32 p;
++
++	if (x <= 1ULL)
++		return 0;
++
++	exp = fls64(x) - 1;
++	if (exp >= NAP_Q16_SHIFT)
++		m = (u32)((x >> (exp - NAP_Q16_SHIFT)) - NAP_Q16_ONE);
++	else
++		m = (u32)((x << (NAP_Q16_SHIFT - exp)) - NAP_Q16_ONE);
++
++	/* m * (1.4425 - m * (0.7213 - m * 0.4808)) in Q16.16 */
++	p = q16_mul((s32)m, 31510);	/* 0.4808 */
++	p = 47271 - p;			/* 0.7213 */
++	p = q16_mul((s32)m, p);
++	p = 94536 - p;			/* 1.4425 */
++	p = q16_mul((s32)m, p);
++
++	return ((s32)exp << NAP_Q16_SHIFT) + p;
++}
++
++/*
++ * Logistic sigmoid(x) in Q16.16 -> [0, NAP_Q16_ONE].
++ * sigmoid(x) = 1 / (1 + 2^(-1.442695 * x))
++ */
++static s32 nap_int_sigmoid(s32 x_q16)
++{
++	s32 z, xi, f, e_f;
++	u64 exp2_z;
++
++	x_q16 = q16_clamp(x_q16, -10 * NAP_Q16_ONE, 10 * NAP_Q16_ONE);
++	z = -q16_mul(x_q16, 94548);	/* -1.442695 * x */
++
++	xi = z >> NAP_Q16_SHIFT;
++	f = z - (xi << NAP_Q16_SHIFT);
++
++	/* 2^f on [0, 1): 1 + f*(0.6931472 + f*(0.2402265 + f*0.0555041)) */
++	e_f = q16_mul(f, 3637);		/* 0.0555041 */
++	e_f = 15743 + e_f;		/* 0.2402265 */
++	e_f = q16_mul(f, e_f);
++	e_f = 45426 + e_f;		/* 0.6931472 */
++	e_f = NAP_Q16_ONE + q16_mul(f, e_f);
++
++	if (xi >= 16)
++		return 0;
++	if (xi <= -16)
++		return NAP_Q16_ONE;
++
++	if (xi >= 0)
++		exp2_z = (u64)e_f << xi;
++	else
++		exp2_z = (u64)e_f >> (-xi);
++
++	return (s32)div64_u64((u64)NAP_Q16_ONE << NAP_Q16_SHIFT,
++			      (u64)NAP_Q16_ONE + exp2_z);
++}
++
++static inline s32 nap_prng_q16(u32 *state, s32 scale_q16)
++{
++	s32 r_q15;
++
++	*state = *state * 1664525u + 1013904223u;
++	r_q15 = (s32)*state >> 16;	/* [-32768, 32767] */
++	return (s32)(((s64)r_q15 * (s64)scale_q16) >> 15);
++}
++
++static void nap_int_init_weights(struct nap_cpu_data *d)
++{
++	u32 rng = NAP_PRNG_SEED;
++	/* sqrt(6 / 16) ≈ 0.612372 -> 40132 in Q16.16; 0.01 -> 655 */
++	const s32 scale_h1 = 40132;
++	const s32 scale_out = 655;
++	int i, j;
++
++	for (i = 0; i < NAP_INPUT_SIZE; i++)
++		for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++			d->int_w_h1[i][j] = nap_prng_q16(&rng, scale_h1);
++
++	memset(d->int_b_h1, 0, sizeof(d->int_b_h1));
++
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++		d->int_w_out[j] = nap_prng_q16(&rng, scale_out);
++
++	d->int_b_out = 0;
++
++	/* Neuron 0 pass-through for feature[0] = log2(sleep_length) */
++	for (i = 0; i < NAP_INPUT_SIZE; i++)
++		d->int_w_h1[i][0] = 0;
++	d->int_w_h1[0][0] = NAP_Q16_ONE;
++	d->int_b_h1[0] = 0;
++	d->int_w_out[0] = NAP_Q16_ONE;
++}
++
++static void nap_int_init_log2_tres(struct nap_cpu_data *d,
++				   struct cpuidle_driver *drv)
++{
++	int i;
++
++	for (i = 0; i < drv->state_count; i++) {
++		u64 tres = nap_state_target_residency_ns(&drv->states[i]);
++
++		d->int_log2_tres[i] = nap_int_log2(tres > 1ULL ? tres : 1ULL);
++	}
++
++	for (i = 1; i < drv->state_count; i++)
++		d->int_thr_ord[i - 1] = d->int_log2_tres[i];
++}
++
++static void nap_int_extract_features(struct cpuidle_driver *drv,
++				     struct cpuidle_device *dev,
++				     struct nap_cpu_data *d,
++				     u64 sleep_length_ns,
++				     s64 latency_req,
++				     bool update_history)
++{
++	u64 sleep_ns, last_ns, busy_ns, abs_err_us;
++	s64 err_us;
++	s32 r0, r1, r2, r3;
++	int i, n, prev;
++	s64 sum;
++	s32 lmin, lmax;
++	u64 deepest_lat;
++
++	sleep_ns = max_t(u64, sleep_length_ns, 1ULL);
++	last_ns = max_t(u64, (u64)dev->last_residency * NSEC_PER_USEC, 1ULL);
++	busy_ns = max_t(u64, local_clock() - d->prev_idle_exit, 1ULL);
++
++	err_us = d->last_prediction_error / 1000;
++	abs_err_us = (u64)(err_us >= 0 ? err_us : -err_us);
++
++	r0 = nap_int_log2(sleep_ns);
++	r1 = nap_int_log2(last_ns);
++	r2 = nap_int_log2(busy_ns);
++	r3 = nap_int_log2(abs_err_us + 1ULL);
++
++	d->int_features[0] = r0;
++	d->int_features[1] = r1;
++	d->int_features[6] = r2;
++	d->int_features[5] = (err_us < 0) ? -r3 : r3;
++
++	if (update_history) {
++		prev = (d->hist_idx - 1 + NAP_HISTORY_SIZE) % NAP_HISTORY_SIZE;
++		d->int_log_history[prev] = r1;
++	}
++
++	n = d->hist_count;
++	if (n == 0) {
++		d->int_features[2] = 0;
++		d->int_features[3] = 0;
++		d->int_features[4] = 0;
++	} else {
++		sum = d->int_log_history[0];
++		lmin = d->int_log_history[0];
++		lmax = d->int_log_history[0];
++
++		for (i = 1; i < n; i++) {
++			s32 v = d->int_log_history[i];
++
++			sum += v;
++			lmin = q16_min(lmin, v);
++			lmax = q16_max(lmax, v);
++		}
++		d->int_features[2] = (s32)div64_s64(sum, n);
++		d->int_features[3] = lmin;
++		d->int_features[4] = lmax;
++	}
++
++	deepest_lat = nap_state_exit_latency_ns(&drv->states[drv->state_count - 1]);
++	if (latency_req < PM_QOS_LATENCY_ANY_NS && deepest_lat > 0) {
++		u64 lreq = (u64)max_t(s64, latency_req, 1LL);
++
++		d->int_features[7] = nap_int_log2(lreq) - nap_int_log2(deepest_lat);
++	} else {
++		d->int_features[7] = 0;
++	}
++
++	d->last_predicted_ns = (s64)sleep_length_ns;
++}
++
++static void nap_int_forward(struct nap_cpu_data *d)
++{
++	s64 acc[NAP_HIDDEN_SIZE];
++	s64 sum;
++	int i, j;
++
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++		acc[j] = (s64)d->int_b_h1[j] << NAP_Q16_SHIFT;
++
++	for (i = 0; i < NAP_INPUT_SIZE; i++) {
++		s64 x = d->int_features[i];
++
++		for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++			acc[j] += (s64)d->int_w_h1[i][j] * x;
++	}
++
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++) {
++		s32 h = (s32)(acc[j] >> NAP_Q16_SHIFT);
++
++		d->int_hidden_out[j] = h > 0 ? h : 0;
++	}
++
++	sum = (s64)d->int_b_out << NAP_Q16_SHIFT;
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++		sum += (s64)d->int_w_out[j] * (s64)d->int_hidden_out[j];
++
++	d->int_nn_output = (s32)(sum >> NAP_Q16_SHIFT);
++}
++
++static void nap_int_learn(struct nap_cpu_data *d,
++			  s32 d_out_q16,
++			  s32 lr_q16,
++			  s32 clamp_q16)
++{
++	s32 d_hid[NAP_HIDDEN_SIZE];
++	s32 lo = -clamp_q16;
++	s32 hi = clamp_q16;
++	int i, j;
++
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++) {
++		if (d->int_hidden_out[j] > 0)
++			d_hid[j] = q16_mul_round(d->int_w_out[j], d_out_q16);
++		else
++			d_hid[j] = 0;
++	}
++
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++) {
++		s32 g = q16_clamp(q16_mul_round(d->int_hidden_out[j], d_out_q16), lo, hi);
++
++		d->int_w_out[j] -= q16_mul_round(lr_q16, g);
++	}
++
++	d->int_b_out -= q16_mul_round(lr_q16, q16_clamp(d_out_q16, lo, hi));
++
++	for (i = 0; i < NAP_INPUT_SIZE; i++) {
++		s32 vf = d->int_features[i];
++
++		for (j = 0; j < NAP_HIDDEN_SIZE; j++) {
++			s32 g = q16_clamp(q16_mul_round(vf, d_hid[j]), lo, hi);
++
++			d->int_w_h1[i][j] -= q16_mul_round(lr_q16, g);
++		}
++	}
++
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++) {
++		s32 g = q16_clamp(d_hid[j], lo, hi);
++
++		d->int_b_h1[j] -= q16_mul_round(lr_q16, g);
++	}
++}
++
++int nap_int_select(struct cpuidle_driver *drv,
++		   struct cpuidle_device *dev,
++		   struct nap_cpu_data *d,
++		   u64 sleep_length_ns,
++		   s64 latency_req)
++{
++	u8 gov_mode = READ_ONCE(d->gov_mode);
++	bool update_history = false;
++
++	if (unlikely(!d->int_initialized || READ_ONCE(d->reset_pending))) {
++		nap_int_init_weights(d);
++		nap_int_init_log2_tres(d, drv);
++		nap_int_init_cost_tables(d, drv, dev);
++		memset(d->int_bin_count, 0, sizeof(d->int_bin_count));
++		memset(d->int_log_history, 0, sizeof(d->int_log_history));
++		d->cached_lr_q16 = nap_millths_to_q16(READ_ONCE(d->learning_rate_millths));
++		d->cached_clamp_q16 = nap_millths_to_q16(READ_ONCE(d->max_grad_norm_millths));
++		d->cached_conf_q16 = nap_millths_to_q16(READ_ONCE(d->conf_millths));
++		d->have_sample = false;
++		d->stats.learn_count = 0;
++		d->needs_learn = false;
++		d->int_nn_valid = false;
++		WRITE_ONCE(d->reset_pending, false);
++		d->int_initialized = true;
++	}
++
++	/*
++	 * Fast path for cost mode (default v0.7+):
++	 * Update only the empirical surprise histogram & overshoot penalty EMA,
++	 * skipping the unused NN feature extraction, MLP forward pass, backprop,
++	 * and floor histogram completely.
++	 */
++	if (gov_mode == NAP_MODE_COST) {
++		if (d->have_sample) {
++			nap_int_update_surprise(d, d->learn_actual_ns,
++						d->last_sleep_length_ns,
++						d->last_selected_idx, drv);
++			d->needs_learn = false;
++			d->have_sample = false;
++		}
++		d->int_nn_valid = false;
++		d->last_sleep_length_ns = sleep_length_ns;
++		d->stats.cost_selects++;
++		return nap_int_select_cost(drv, dev, d, sleep_length_ns,
++					   latency_req);
++	}
++
++	/* Survival mode (v0.5 ordinal survival head + calibrated NN prior) */
++	if (d->have_sample) {
++		int k, label_bin = 0;
++
++		nap_int_update_surprise(d, d->learn_actual_ns,
++					d->last_sleep_length_ns,
++					d->last_selected_idx, drv);
++
++		if (d->needs_learn && d->int_nn_valid) {
++			s32 base_lr = READ_ONCE(d->cached_lr_q16);
++			s32 clamp_val = READ_ONCE(d->cached_clamp_q16);
++			s32 s = d->int_nn_output;
++			s32 g = 0;
++
++			for (k = 1; k < drv->state_count; k++) {
++				s32 th = d->int_thr_ord[k - 1];
++				s32 q = nap_int_sigmoid(s - th);
++				s32 y = (d->learn_actual_ns >=
++					 nap_state_target_residency_ns(&drv->states[k]))
++					? NAP_Q16_ONE : 0;
++				s32 err = q - y;
++				s32 lo = d->int_log2_tres[k] - (6 << NAP_Q16_SHIFT);
++				s32 hi = d->int_log2_tres[k] + (6 << NAP_Q16_SHIFT);
++				s32 step = q16_clamp(q16_mul_round(base_lr, err),
++						     -clamp_val, clamp_val);
++
++				g += err;
++				d->int_thr_ord[k - 1] = q16_clamp(th + step, lo, hi);
++			}
++
++			d->stats.learn_count++;
++			nap_int_learn(d, g, base_lr, clamp_val);
++		}
++		d->needs_learn = false;
++
++		BUILD_BUG_ON(NAP_FLOOR_WIN != 128);
++		for (k = 1; k < drv->state_count; k++) {
++			if (d->learn_actual_ns >=
++			    nap_state_target_residency_ns(&drv->states[k]))
++				label_bin = k;
++		}
++		for (k = 0; k < drv->state_count; k++) {
++			d->int_bin_count[k] =
++				(s32)(((u64)(u32)d->int_bin_count[k] *
++				       (NAP_FLOOR_WIN - 1u)) >> 7);
++		}
++		d->int_bin_count[label_bin] += NAP_Q16_ONE;
++
++		update_history = true;
++		d->have_sample = false;
++	}
++
++	nap_int_extract_features(drv, dev, d, sleep_length_ns, latency_req,
++				 update_history);
++	nap_int_forward(d);
++	d->int_nn_valid = true;
++	d->last_sleep_length_ns = sleep_length_ns;
++
++	d->stats.survival_selects++;
++	{
++		s32 conf = READ_ONCE(d->cached_conf_q16);
++		s32 s = d->int_nn_output;
++		s32 sleep_log2 = d->int_features[0];
++		s64 suffix[CPUIDLE_STATE_MAX];
++		s64 total = 0;
++		s32 qmin = NAP_Q16_ONE;
++		int k, m = 0, idx = 0;
++
++		for (k = 0; k < drv->state_count; k++)
++			total += d->int_bin_count[k];
++
++		suffix[drv->state_count - 1] = d->int_bin_count[drv->state_count - 1];
++		for (k = drv->state_count - 2; k >= 0; k--)
++			suffix[k] = suffix[k + 1] + d->int_bin_count[k];
++
++		for (k = 1; k < drv->state_count; k++) {
++			s32 q_nn = nap_int_sigmoid(s - d->int_thr_ord[k - 1]);
++			s64 num = ((s64)NAP_PRIOR_K * (s64)q_nn) + suffix[k];
++			s64 den = ((s64)NAP_PRIOR_K << NAP_Q16_SHIFT) + total;
++			s32 q = (den > 0) ? (s32)div64_s64(num << NAP_Q16_SHIFT, den) : 0;
++
++			if (d->int_log2_tres[k] > sleep_log2)
++				q = 0;
++			if (q < qmin)
++				qmin = q;
++			q = qmin;
++
++			if (q >= conf)
++				m = k;
++			else
++				break;
++		}
++
++		for (k = m; k >= 1; k--) {
++			if (dev->states_usage[k].disable)
++				continue;
++			if (nap_state_exit_latency_ns(&drv->states[k]) > latency_req)
++				continue;
++			idx = k;
++			break;
++		}
++		return idx;
++	}
++}
+diff --git a/drivers/cpuidle/governors/nap/nap_fpu.c b/drivers/cpuidle/governors/nap/nap_fpu.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/cpuidle/governors/nap/nap_fpu.c
+@@ -0,0 +1,475 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * nap_fpu.c — floating-point code for the NAP cpuidle governor
++ *
++ * This file is compiled with the FPU restriction lifted (CFLAGS_REMOVE
++ * -mgeneral-regs-only) so the compiler may use hardware floating-point /
++ * SIMD instructions.  ALL functions here MUST be called only from within
++ * kernel_neon_begin()/kernel_neon_end() blocks.
++ *
++ * Keeping FP code in a separate translation unit ensures the compiler
++ * cannot emit FP instructions in non-FPU code paths (nap.c), which would
++ * silently corrupt userspace FP register state.
++ */
++
++#include <linux/cpuidle.h>
++#include <linux/math64.h>
++#include <linux/percpu.h>
++#include <linux/pm_qos.h>
++#include <linux/sched/clock.h>
++#include <linux/string.h>
++#include <linux/tick.h>
++
++#include "nap.h"
++
++/* ================================================================
++ * Float math helpers
++ * ================================================================ */
++
++static inline float float_min(float a, float b) { return a < b ? a : b; }
++static inline float float_max(float a, float b) { return a > b ? a : b; }
++
++/*
++ * Kernel-safe sqrtf using the ARM64 fsqrt instruction directly.
++ * This file is always compiled with the FPU restriction lifted,
++ * so "w" (SIMD/FLOATING-POINT) registers are available.
++ */
++static inline float nap_sqrtf(float x)
++{
++	asm("fsqrt %s0, %s1" : "=w"(x) : "w"(x));
++	return x;
++}
++
++/* Scalar log2 approximation (same algorithm as the upstream fast_log2f_sse) */
++static inline float fast_log2f(float x)
++{
++	union { float f; u32 i; } u = { .f = x };
++	int exp = (int)((u.i >> 23) & 0xFFu) - 127;
++	float e = (float)exp;
++	float m, p;
++
++	u.i = (u.i & 0x7FFFFFu) | (127u << 23);
++	m = u.f - 1.0f;
++
++	p = m * 0.4808f;
++	p = 0.7213f - p;
++	p = m * p;
++	p = 1.4425f - p;
++	p = m * p;
++
++	return e + p;
++}
++
++/*
++ * Scalar 2^x approximation: integer part via exponent bits, fractional part
++ * via a minimax cubic on [0,1] (error < 1e-4).  Used to build the logistic.
++ */
++static inline float fast_exp2f(float x)
++{
++	union { u32 i; float f; } v;
++	int xi;
++	float f;
++
++	if (x > 60.0f)
++		x = 60.0f;
++	else if (x < -60.0f)
++		x = -60.0f;
++
++	xi = (int)x;
++	if (x < (float)xi)
++		xi--;			/* floor toward negative infinity */
++	f = x - (float)xi;
++
++	v.i = (u32)((xi + 127) << 23);	/* 2^xi */
++	return v.f * (1.0f + f * (0.6931472f +
++			f * (0.2402265f + f * 0.0555041f)));
++}
++
++/* Logistic sigmoid: sigmoid(x) = 1 / (1 + e^-x) = 1 / (1 + 2^(-x*log2(e))) */
++static inline float nap_sigmoidf(float x)
++{
++	return 1.0f / (1.0f + fast_exp2f(-1.4426950f * x));
++}
++
++/*
++ * Robustness floor and Beta-Binomial shrinkage.
++ *
++ * bin_count[] is an exponentially decayed histogram (window NAP_FLOOR_WIN, in
++ * idles) of which idle-state bin each idle landed in, updated every idle; its
++ * survival estimate is a fast, forgetting-resistant memory.  The decision
++ * treats the NN survival as a prior worth NAP_PRIOR_K pseudo-observations and
++ * the decayed histogram as data:
++ *   q_k = (NAP_PRIOR_K * q_nn_k + count(>=k)) / (NAP_PRIOR_K + total).
++ * Cold (no data) follows the NN; once the histogram fills it dominates.
++ */
++#define NAP_FLOOR_WIN  128
++#define NAP_PRIOR_K    16
++
++/* ================================================================
++ * Deterministic PRNG for weight initialization (LCG)
++ * ================================================================ */
++
++static inline float nap_prng_float(u32 *state)
++{
++	*state = *state * 1664525u + 1013904223u;
++	return (float)(s32)*state * (1.0f / 2147483648.0f);
++}
++
++/* ================================================================
++ * Weight initialization
++ *
++ * The NN directly outputs predicted sleep time in log2(ns) space.
++ * Hidden neuron 0 is initialized as a pass-through for feature[0]
++ * (log2(sleep_length)), so the initial output ≈ log2(sleep_length).
++ * This matches the pre-learning behavior of selecting the deepest
++ * state that fits within sleep_length.
++ *
++ * Other hidden neurons are Xavier-initialized with near-zero output
++ * weights so their initial contribution is negligible.  Biases = 0.
++ * ================================================================ */
++
++#define NAP_PRNG_SEED 42u
++
++static void nap_init_weights(struct nap_weights *w)
++{
++	u32 rng = NAP_PRNG_SEED;
++	float scale_h1, scale_out;
++	int i, j;
++
++	/* Xavier uniform: U(-sqrt(6/(fan_in+fan_out)), +sqrt(6/(...))) */
++	scale_h1  = nap_sqrtf(6.0f / (float)(NAP_INPUT_SIZE + NAP_HIDDEN_SIZE));
++	scale_out = 0.01f;
++
++	/* Hidden layer weights */
++	for (i = 0; i < NAP_INPUT_SIZE; i++)
++		for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++			w->w_h1[i][j] = nap_prng_float(&rng) * scale_h1;
++
++	/* Hidden biases: zero (standard) */
++	memset(w->b_h1, 0, sizeof(w->b_h1));
++
++	/* Output weights: near-zero for ~0 initial contribution */
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++		w->w_out[j] = nap_prng_float(&rng) * scale_out;
++
++	/* Output bias: zero */
++	w->b_out = 0.0f;
++
++	/*
++	 * Neuron 0: pass-through for feature[0] = log2(sleep_length).
++	 * hidden[0] = ReLU(1.0 * input[0] + 0) = input[0]  (always > 0)
++	 * output += 1.0 * hidden[0] = log2(sleep_length)
++	 *
++	 * Override the random init above so initial output ≈ input[0].
++	 */
++	for (i = 0; i < NAP_INPUT_SIZE; i++)
++		w->w_h1[i][0] = 0.0f;
++	w->w_h1[0][0] = 1.0f;
++	w->b_h1[0] = 0.0f;
++	w->w_out[0] = 1.0f;
++}
++
++/*
++ * Precompute log2(target_residency) per state and seed the ordinal
++ * thresholds.  log2_tres[k] is the boundary location in score space: it
++ * seeds thr_ord[k-1], bounds its learned drift, and clamps the score
++ * against the timer in the decision layer.
++ */
++static void nap_init_log2_tres(struct nap_cpu_data *d,
++			       struct cpuidle_driver *drv)
++{
++	int i;
++
++	for (i = 0; i < drv->state_count; i++) {
++		float tres = float_max(
++			(float)nap_state_target_residency_ns(&drv->states[i]),
++			1.0f);
++
++		d->log2_tres[i] = fast_log2f(tres);
++	}
++
++	/*
++	 * Seed each ordinal threshold at its boundary's log2(target_residency),
++	 * so before learning q_k crosses 0.5 exactly when the score (initially
++	 * ~= log2(sleep_length)) reaches that state's target_residency.  This
++	 * reproduces the deepest-state-that-fits default until learning adapts.
++	 */
++	for (i = 1; i < drv->state_count; i++)
++		d->weights.thr_ord[i - 1] = d->log2_tres[i];
++}
++
++/* ================================================================
++ * Feature extraction helpers
++ * ================================================================ */
++
++struct logring_stats {
++	float avg;
++	float min;
++	float max;
++};
++
++/*
++ * Compute log_history statistics: avg, min, max (scalar version).
++ */
++static void logring_compute(const struct nap_cpu_data *d,
++			    struct logring_stats *s)
++{
++	int i, n = d->hist_count;
++	float sum, val;
++
++	if (n == 0) {
++		*s = (struct logring_stats){ 0 };
++		return;
++	}
++
++	sum = d->log_history[0];
++	s->min = sum;
++	s->max = sum;
++
++	for (i = 1; i < n; i++) {
++		val = d->log_history[i];
++		sum += val;
++		s->min = float_min(s->min, val);
++		s->max = float_max(s->max, val);
++	}
++
++	s->avg = sum / (float)n;
++}
++
++static void nap_extract_features(struct cpuidle_driver *drv,
++				 struct cpuidle_device *dev,
++				 float out[NAP_INPUT_SIZE],
++				 u64 sleep_length_ns,
++				 s64 latency_req,
++				 bool update_history)
++{
++	struct nap_cpu_data *d = this_cpu_ptr(&nap_data);
++	struct logring_stats lr;
++	u64 busy_ns;
++
++	busy_ns = local_clock() - d->prev_idle_exit;
++
++	/*
++	 * Scalar log2 batch (upstream did 4 values per fast_log2f_sse call):
++	 *   [0] sleep_length   → out[0]
++	 *   [1] last_residency → out[1], also stored to log_history
++	 *   [2] busy_ns        → out[6]
++	 *   [3] |pred_error_us| + 1 → out[5] (sign restored after)
++	 */
++	{
++		float err_f = (float)(d->last_prediction_error / 1000);
++		float abs_err = (err_f >= 0.0f) ? err_f : -err_f;
++		float in0, in1, in2, in3;
++		float r0, r1, r2, r3;
++
++		in0 = float_max((float)sleep_length_ns, 1.0f);
++		in1 = float_max((float)((u64)dev->last_residency *
++					NSEC_PER_USEC), 1.0f);
++		in2 = float_max((float)busy_ns, 1.0f);
++		in3 = abs_err + 1.0f;
++
++		r0 = fast_log2f(in0);
++		r1 = fast_log2f(in1);
++		r2 = fast_log2f(in2);
++		r3 = fast_log2f(in3);
++
++		out[0] = r0;
++		out[1] = r1;
++		out[6] = r2;
++
++		/* out[5]: sign-preserving log2(|err_us| + 1) */
++		{
++			union { float f; u32 i; } res = { .f = r3 };
++			union { float f; u32 i; } sgn = { .f = err_f };
++
++			res.i |= sgn.i & 0x80000000u;
++			out[5] = res.f;
++		}
++
++		/* Update log_history ring buffer only for non-short-circuited idles */
++		if (update_history) {
++			int prev = (d->hist_idx - 1 + NAP_HISTORY_SIZE) %
++				   NAP_HISTORY_SIZE;
++			d->log_history[prev] = r1;
++		}
++	}
++
++	/* Compute log_history statistics: avg, min, max */
++	logring_compute(d, &lr);
++	out[2] = lr.avg;
++	out[3] = lr.min;
++	out[4] = lr.max;
++
++	/* out[7]: log2(latency_req) - log2(deepest_lat), 0 if unconstrained */
++	{
++		u64 deepest_lat = nap_state_exit_latency_ns(
++					&drv->states[drv->state_count - 1]);
++		bool lat_valid = (latency_req < PM_QOS_LATENCY_ANY_NS &&
++				  deepest_lat > 0);
++
++		if (lat_valid)
++			out[7] = fast_log2f(float_max((float)latency_req, 1.0f))
++			       - fast_log2f(float_max((float)deepest_lat, 1.0f));
++		else
++			out[7] = 0.0f;
++	}
++
++	d->last_predicted_ns = (s64)sleep_length_ns;
++}
++
++/* ================================================================
++ * NEON entry point for nap_select
++ *
++ * Called within kernel_neon_begin()/kernel_neon_end().
++ * Returns: selected idle state index (>= 0), or -1 to fall back
++ *          to the integer heuristic.
++ * ================================================================ */
++
++int nap_fpu_select(struct cpuidle_driver *drv,
++		   struct cpuidle_device *dev,
++		   struct nap_cpu_data *d,
++		   u64 sleep_length_ns,
++		   s64 latency_req)
++{
++	bool update_history = false;
++
++	/* Handle deferred weight reset (set by sysfs or nap_enable) */
++	if (unlikely(d->reset_pending)) {
++		nap_init_weights(&d->weights);
++		nap_init_log2_tres(d, drv);
++		memset(d->bin_count, 0, sizeof(d->bin_count));
++		d->have_sample = false;
++		d->stats.learn_count = 0;
++		d->needs_learn = false;
++		d->reset_pending = false;
++	}
++
++	/*
++	 * Per-idle feedback against the just-realized idle duration.
++	 *
++	 * Every idle: update the decayed floor histogram so it stays current.
++	 * Only every learn_interval (needs_learn): apply the ordinal-threshold
++	 * updates and the trunk/score-head backprop, using the previous pass's
++	 * stored score, hidden activations and features.  Under the shared-score
++	 * proportional-odds model the gradient w.r.t. the score is the scalar
++	 * g = sum_k (q_k - y_k), which drives the existing backprop unchanged.
++	 * The loss is symmetric -- any responsiveness bias lives in the decision
++	 * layer, not here.
++	 */
++	if (d->have_sample) {
++		float decay = (float)(NAP_FLOOR_WIN - 1) / (float)NAP_FLOOR_WIN;
++		int k, label_bin = 0;
++
++		if (d->needs_learn) {
++			float base_lr = (float)d->learning_rate_millths / 1000.0f;
++			float clamp_val = (float)d->max_grad_norm_millths / 1000.0f;
++			float s = d->nn_output;
++			float g = 0.0f;
++
++			for (k = 1; k < drv->state_count; k++) {
++				float th = d->active_w->thr_ord[k - 1];
++				float q = nap_sigmoidf(s - th);
++				float y = (d->learn_actual_ns >=
++					   nap_state_target_residency_ns(
++						&drv->states[k]))
++					  ? 1.0f : 0.0f;
++				float err = q - y;
++				float lo = d->log2_tres[k] - 6.0f;
++				float hi = d->log2_tres[k] + 6.0f;
++
++				g += err;
++				d->active_w->thr_ord[k - 1] =
++					fclampf(th + fclampf(base_lr * err,
++							     -clamp_val, clamp_val),
++						lo, hi);
++			}
++			d->learn_d_out = g;
++			d->learn_lr = base_lr;
++			d->stats.learn_count++;
++			nap_nn_learn_sclr(d);
++			d->needs_learn = false;
++		}
++
++		/* Floor histogram update, every idle */
++		for (k = 1; k < drv->state_count; k++)
++			if (d->learn_actual_ns >=
++			    nap_state_target_residency_ns(&drv->states[k]))
++				label_bin = k;
++		for (k = 0; k < drv->state_count; k++)
++			d->bin_count[k] *= decay;
++		d->bin_count[label_bin] += 1.0f;
++
++		update_history = true;
++		d->have_sample = false;
++	}
++
++	/*
++	 * Feature extraction + NN forward pass.
++	 * features_f32 is __aligned(32) in nap_cpu_data.
++	 */
++	nap_extract_features(drv, dev, d->features_f32, sleep_length_ns,
++			     latency_req, update_history);
++
++	d->active_w = &d->weights;
++
++	nap_nn_forward_sclr(d->features_f32, &d->nn_output, d->hidden_out,
++			    d->active_w);
++
++	/*
++	 * Decision layer.
++	 *
++	 * For each boundary k the survival probability q_k is a Beta-Binomial
++	 * shrinkage of the NN survival sigmoid(s - thr_ord) (a prior worth
++	 * NAP_PRIOR_K pseudo-observations) toward the decayed histogram (data):
++	 * the NN drives cold start, the floor takes over as it fills.  A running
++	 * minimum enforces a monotone non-increasing survival curve, and the next
++	 * timer event caps the reachable depth (a deeper state cannot be earned
++	 * past it).  The confidence level is the single responsiveness dial: pick
++	 * the deepest feasible state whose survival still meets it.
++	 */
++	{
++		float conf = (float)d->conf_millths / 1000.0f;
++		float s = d->nn_output;
++		float sleep_log2 = d->features_f32[0];
++		float suffix[CPUIDLE_STATE_MAX];
++		float total = 0.0f;
++		float qmin = 1.0f;
++		int k, m = 0, idx = 0;
++
++		for (k = 0; k < drv->state_count; k++)
++			total += d->bin_count[k];
++
++		suffix[drv->state_count - 1] =
++			d->bin_count[drv->state_count - 1];
++		for (k = drv->state_count - 2; k >= 0; k--)
++			suffix[k] = suffix[k + 1] + d->bin_count[k];
++
++		for (k = 1; k < drv->state_count; k++) {
++			float q_nn = nap_sigmoidf(s - d->active_w->thr_ord[k - 1]);
++			float q = ((float)NAP_PRIOR_K * q_nn + suffix[k]) /
++				  ((float)NAP_PRIOR_K + total);
++
++			if (d->log2_tres[k] > sleep_log2)
++				q = 0.0f;	/* cannot idle past the next timer */
++			if (q < qmin)
++				qmin = q;
++			q = qmin;
++
++			if (q >= conf)
++				m = k;
++			else
++				break;
++		}
++
++		for (k = m; k >= 1; k--) {
++			if (dev->states_usage[k].disable)
++				continue;
++			if (nap_state_exit_latency_ns(&drv->states[k]) >
++			    latency_req)
++				continue;
++			idx = k;
++			break;
++		}
++		return idx;
++	}
++}
+diff --git a/drivers/cpuidle/governors/nap/nap_nn_sclr.c b/drivers/cpuidle/governors/nap/nap_nn_sclr.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/cpuidle/governors/nap/nap_nn_sclr.c
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * nap_nn_sclr.c — scalar forward pass and backpropagation for the nap MLP
++ *
++ * 8→8 trunk + scalar score s feeding the ordinal survival head.
++ *
++ * This is a pure scalar C reimplementation of the upstream SSE2 kernels
++ * (nap_nn_sse2.c), bit-for-bit matching their arithmetic order and
++ * clamping semantics so the trained weights behave identically on ARM64.
++ * No SIMD intrinsics; the compiler may still use FP/SIMD registers since
++ * this file is compiled with -mgeneral-regs-only lifted.
++ *
++ * Must be called within kernel_neon_begin/end.
++ */
++
++#include "nap.h"
++
++void nap_nn_forward_sclr(const float *input,
++			 float *output,
++			 float *hidden_save,
++			 const struct nap_weights *w)
++{
++	float acc[NAP_HIDDEN_SIZE];
++	int i, j;
++
++	/* === Hidden layer: h[j] = b_h1[j] + sum_i w_h1[i][j] * input[i] === */
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++		acc[j] = w->b_h1[j];
++
++	for (i = 0; i < NAP_INPUT_SIZE; i++) {
++		float x = input[i];
++
++		for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++			acc[j] += w->w_h1[i][j] * x;
++	}
++
++	/* ReLU */
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++		acc[j] = acc[j] > 0.0f ? acc[j] : 0.0f;
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++		hidden_save[j] = acc[j];
++
++	/* === Output layer: dot(hidden[8], w_out[8]) + b_out → 1 scalar === */
++	{
++		float sum = w->b_out;
++
++		for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++			sum += w->w_out[j] * acc[j];
++
++		*output = sum;
++	}
++}
++
++/*
++ * Online learning (backpropagation) — scalar
++ *
++ * Output: scalar d_out (pre-computed by caller)
++ * Hidden layer: 8 neurons
++ */
++void nap_nn_learn_sclr(struct nap_cpu_data *d)
++{
++	int i, j;
++	float d_out_scalar = d->learn_d_out;
++	float *d_hid = d->learn_d_hid;
++	float lr = d->learn_lr;
++	float clamp_val = (float)d->max_grad_norm_millths / 1000.0f;
++	float v_cl_hi = clamp_val;
++	float v_cl_lo = -clamp_val;
++
++	/*
++	 * Hidden gradient: d_hid[j] = relu'(h[j]) * w_out[j] * d_out.
++	 * Must be computed before output weight update to use pre-update
++	 * w_out.
++	 */
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++		d_hid[j] = (d->hidden_out[j] > 0.0f)
++			   ? d->active_w->w_out[j] * d_out_scalar : 0.0f;
++
++	/* Output weight update: w_out[j] -= lr * clamp(h[j] * d_out) */
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++		d->active_w->w_out[j] -=
++			lr * fclampf(d->hidden_out[j] * d_out_scalar,
++				     v_cl_lo, v_cl_hi);
++
++	/* Output bias update: b_out -= lr * clamp(d_out) */
++	d->active_w->b_out -= lr * fclampf(d_out_scalar, v_cl_lo, v_cl_hi);
++
++	/* Hidden weight update: w_h1[i][j] -= lr * clamp(feat[i] * d_hid[j]) */
++	for (i = 0; i < NAP_INPUT_SIZE; i++) {
++		float vf = d->features_f32[i];
++
++		for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++			d->active_w->w_h1[i][j] -=
++				lr * fclampf(vf * d_hid[j], v_cl_lo, v_cl_hi);
++	}
++
++	/* Hidden bias update: b_h1[j] -= lr * clamp(d_hid[j]) */
++	for (j = 0; j < NAP_HIDDEN_SIZE; j++)
++		d->active_w->b_h1[j] -=
++			lr * fclampf(d_hid[j], v_cl_lo, v_cl_hi);
++}
+-- 
+2.43.0

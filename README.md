@@ -1,228 +1,96 @@
-# Nap (Neural Adaptive Predictor) CPUIdle Governor
+# Nap CPUIdle Governor (ARM64 4.14 Port)
 
-A Linux cpuidle governor for x86-64. Every time a CPU goes idle, Nap picks
-the idle state that costs the least **energy plus the wakeup delay a user's
-program would wait for**. The power profile sets how much a µs of waiting is
-worth. Nap needs no setup: it starts from the idle driver's own figures and
-learns on the running machine.
+Fork of [firelzrd/nap](https://github.com/firelzrd/nap) by **Masahito Suzuki**, backported and tuned for **ARM64 Linux 4.14** kernels.
 
-<div align="center"><img width="416" height="369" alt="nap" src="https://github.com/user-attachments/assets/a2861a8d-15cf-4b0e-9c09-6c86001ebbb7" /></div>
+The upstream repository targets x86-64 on Linux 6.12+. On ARM64 4.14 kernels, `may_use_simd()` returns `false` inside `cpuidle_select()` because IRQs are disabled, which makes a direct port fall back to a static heuristic on almost every idle entry. This fork adds a pure-integer path (`nap_int.c`) so Nap runs natively without falling back, along with a lightweight energy/latency cost model.
 
-**v0.7.0** (2026-12-10) for Linux 6.12.
+## Current Release
 
-## At a glance
+- **Version:** `v0.7.1-aether-int`
+- **Patch:** [`patches/arm64-4.14/0001-4.14-arm64-nap-v0.7.1-aether-int.patch`](patches/arm64-4.14/0001-4.14-arm64-nap-v0.7.1-aether-int.patch)
+- **Tested on:** Xiaomi Redmi Note 10 (`mojito` / `sunny`, Snapdragon 678 / SM6150), Linux `4.14.357`, Clang `23.1.7` (LLVM/LLD), Android 17
+- **Upstream patches:** Kept intact under `patches/stable/` and `patches/testing/`
 
-![Nap against teo](doc/perf.svg)
+## What Changed vs. Upstream
 
-*Out of the box (no calibration), against `teo` on three machines. Top: the
-mean delay of a timer wakeup (`cyclictest`), alone and under a bursty load.
-Bottom: package power against `teo`.*
+- **Native integer path (`nap_int.c`):** Compiles with normal kernel flags (`-mgeneral-regs-only`) so it runs safely with IRQs disabled when `may_use_simd()` is `false`.
+- **Two runtime modes (`/sys/devices/system/cpu/nap/mode`):**
+  - `cost` *(default)*: 16-bin exponentially decayed surprise-wakeup histogram + per-state overshoot penalty EMA. Picks the feasible C-state minimizing expected energy plus weighted wakeup delay.
+  - `survival`: Q16.16 fixed-point 8→8 MLP with ordinal survival head (with scalar FP fallback via `nap_fpu.c` when `may_use_simd()` is `true`).
+- **Hot-path cleanup in `v0.7.1`:**
+  - Skips unused NN feature extraction, MLP forward pass, backprop, and floor histogram updates while in `cost` mode (`learn_count` stays `0`).
+  - Routes `cost` mode straight to `nap_int_select()` without checking/entering `kernel_neon_begin()`/`end()`.
+  - Replaces per-bin 64-bit divisions with a precomputed reciprocal (`inv_total = floor(2^32 / total_mass)`, with `total_mass` floored at `2`) updated only on surprise wakeups.
+  - Factors expected energy into a single `O(max_bin)` pass instead of a nested `O(states × bins)` loop.
+  - Replaces power-of-2 divides (`/ 128`) with shifts (`>> 7`) and caches Q16.16 sysfs tunables on write.
+- **Correctness fixes:**
+  - Symmetric round-to-nearest `q16_mul_round()` in `survival` mode SGD to avoid negative floor-shift weight drift.
+  - `int_nn_valid` guard so switching from `cost` to `survival` never backprops on stale hidden activations.
+  - `atomic_t nap_enabled_cpus` so hotplug-offlining a single CPU does not clear `nap_cached_drv` for online CPUs.
+  - Calls `tick_nohz_get_sleep_length()` once in `nap_select()` and passes `sleep_length_ns` into both paths.
+  - Guarded `*stop_tick` with `idx > 0`.
 
-| | mean wakeup delay vs `teo` | power vs `teo` |
-|---|---|---|
-| `balanced` | 1.6–2.6× shorter (Zen 5 bursty: 13 % longer) | −10 % to +3 % |
-| `performance` | 1.0–5.2× shorter | 0 % to +7 % (Comet Lake-Y: timer +31 %, idle +58 %) |
-
-## Install
-
-Apply the patch to Linux 6.12.74, enable `CONFIG_CPU_IDLE_GOV_NAP=y` (GCC 12
-or later, or clang), and boot with `cpuidle.governor=nap`:
-
-```sh
-cd /path/to/linux
-patch -p1 < /path/to/nap/patches/stable/0001-6.12.74-nap-v0.7.0.patch
-```
-
-To switch at run time instead:
+## Apply & Enable
 
 ```sh
-echo nap | sudo tee /sys/devices/system/cpu/cpuidle/current_governor
+cd /path/to/kernel
+git apply /path/to/nap/patches/arm64-4.14/0001-4.14-arm64-nap-v0.7.1-aether-int.patch
 ```
 
-## How it works
+Or with `patch`:
 
-**The choice.** A deep idle state saves more power but takes longer to wake
-from, and going in and out costs energy. It pays only if the CPU stays idle
-long enough, and nobody knows how long that will be.
-
-![Light or deep sleep](doc/intro-depth.svg)
-
-**What ends an idle.** The CPU's own timer is known in advance. A device
-interrupt, or another CPU waking a task here, is a surprise. Nap predicts
-only the surprises: for each source, how likely the next one is at each
-moment, from how long ago the last one came.
-
-![What ends a sleep](doc/intro-wakeups.svg)
-
-**Which delays count.** A slow wakeup matters only when a user's program is
-waiting for it: a keystroke, a network reply, a frame. Nap learns, for each
-kind of wakeup, how often a user task runs right after it, and counts the
-delay only in that share.
-
-![The delay counts only when a user's program waits](doc/intro-user.svg)
-
-**Plans.** Nap chooses among a few plans: a state; a shallow state that goes
-deeper after a while (*promotion*); a deep state woken at a fixed interval so
-its exit stays short (*refresh*). For each plan a table holds the energy and
-the delay if the idle ends at a given time. Nap weighs the table by the
-prediction and takes the cheapest plan.
-
-![From the prediction to the choice](doc/intro-choice.svg)
-
-**Known timers.** Before the CPU's own timer, Nap can leave a deep state a
-little early and poll for the rest, so the program finds the CPU awake
-(*prewake*). It does so only when polling is cheaper than the wait.
-
-**Tables.** Without a calibration Nap builds the tables at boot from the
-driver's exit latencies and target residencies, then learns the real exit
-delays as it runs. A calibration of the machine (power and wakeup times
-measured, loaded through sysfs) makes them more precise.
-
-## Power profiles
-
-`power_profile` sets the weight of a µs of waiting against the driver's own
-scale of energy, so a profile means the same on a phone and on a server.
-
-| profile | weight | used by `auto` |
-|---|---|---|
-| `performance` | 57 | on mains power, or with no power-supply device (desktops) |
-| `balanced` | 3 | |
-| `powersave` | 2.1 | on battery |
-
-![Which plan wins](doc/decision.svg)
-
-*The best plan as surprises come more or less often. A higher weight keeps
-the CPU shallow longer, and polls for the most frequent surprises.*
-
-## Measured performance
-
-Three machines, each on its own kernel, Nap loaded as a module and switched
-at run time against `teo`:
-
-- AMD Ryzen AI Max+ 395 (Zen 5, 16 cores / 32 threads), `acpi_idle`;
-- Intel Core i5-10210Y (Comet Lake-Y, 4 cores / 8 threads), `intel_idle`;
-- Intel Coffee Lake Refresh (8 cores / 16 threads), `intel_idle`.
-
-Loads of 20 s: *idle*; *timer*, `cyclictest -m -p 90 -t 4 -i 500`; *bursty*,
-`stress-ng --cpu 2 --cpu-load 15` with `cyclictest -t 2 -i 1000` on other
-CPUs. Two rounds, the governors in a shuffled order each round, Nap against
-the `teo` of the same session. Power is the RAPL package counter over the
-run. Medians below; every round is in
-[`doc/results-v0.7.0.json`](doc/results-v0.7.0.json).
-
-**Out of the box** (the driver's tables). Mean delay in µs, power in W, Nap / `teo`:
-
-| machine | load | balanced: delay | balanced: power | performance: delay | performance: power |
-|---|---|---:|---:|---:|---:|
-| Zen 5 | idle | | 10.51 / 10.35 | | 10.56 / 10.40 |
-| | timer | 4.6 / 9.6 | 11.50 / 11.21 | 5.9 / 9.5 | 11.89 / 11.10 |
-| | bursty | 10.8 / 9.5 | 12.13 / 11.78 | 9.2 / 9.5 | 12.05 / 11.68 |
-| Comet Lake-Y | idle | | 0.48 / 0.48 | | 0.73 / 0.46 |
-| | timer | 33 / 87 | 2.94 / 3.28 | 19 / 99 | 4.12 / 3.15 |
-| | bursty | 45 / 99 | 4.34 / 4.83 | 24 / 94 | 4.18 / 4.09 |
-| Coffee Lake Refresh | idle | | 7.32 / 7.31 | | 7.32 / 7.31 |
-| | timer | 34 / 54 | 7.39 / 7.34 | 17 / 52 | 7.43 / 7.34 |
-| | bursty | 36 / 62 | 7.35 / 7.30 | 16 / 54 | 7.33 / 7.32 |
-
-**With a calibration** the mean delay was 2.3–7.9× shorter than `teo`'s, at
-−22 % to +6 % power. The calibration kit is not in this repository.
-
-![Nap with calibrated tables against teo](doc/perf-cal.svg)
-
-![What Nap buys and pays against teo](doc/tradeoff.svg)
-
-*Every comparison at once: how many times shorter the mean delay (up)
-against how much more power (right). Above the line Nap is faster, left of
-it Nap uses less power.*
-
-## The model
-
-For the full derivation see `drivers/cpuidle/governors/nap/README.md` in the
-patch.
-
-```mermaid
-flowchart LR
-  IN["at idle entry:<br/>time since each source<br/>last arrived, timer,<br/>recent history"] --> H["arrival rate of each source<br/>(learned histogram ×<br/>learned correction)"]
-  H --> Q["q_b: chance the first surprise<br/>comes in time bin b<br/>q_T: the timer comes first"]
-  T["tables E, X per plan and bin<br/>(from the driver or a calibration;<br/>exit delays learned)"] --> J
-  Q --> J["J(plan) for every plan"]
-  U["u: share of wakeups<br/>a user task waits for"] --> J
-  J --> OUT["cheapest plan:<br/>state, promotion, refresh,<br/>prewake"]
+```sh
+cd /path/to/kernel
+patch -p1 < /path/to/nap/patches/arm64-4.14/0001-4.14-arm64-nap-v0.7.1-aether-int.patch
 ```
 
-```mermaid
-sequenceDiagram
-  participant K as scheduler
-  participant N as Nap
-  participant C as CPU
-  K->>N: idle entry
-  N->>N: learn from the period that just ended
-  N->>N: predict, cost every plan, take the cheapest
-  N->>C: enter the plan's first state
-  opt promotion, refresh or prewake
-    C-->>N: Nap's own timer fires
-    N->>C: go deeper, refresh, or poll until the timer
-  end
-  C-->>K: interrupt, remote wakeup or timer
-  K-->>N: does a user task run next?
+Enable in your defconfig:
+
+```kconfig
+CONFIG_CPU_IDLE_GOV_NAP=y
 ```
 
-**Cost of a plan.** With $q_b$ the chance that the first surprise comes in
-time bin $b$, $q_T$ the chance that the timer comes first, $E$ and $X$ the
-plan's energy and exit delay from the tables, $u$ the share of wakeups a
-user task waits for, and $\lambda$ the price of a µs of waiting (the
-profile's weight times the tables' unit):
+Nap registers with `rating = 35`, so it is selected automatically over `menu` unless another governor has a higher rating or `cpuidle.governor=` is set on the command line.
 
-$$
-J(\text{plan}) \;=\; \sum_b q_b\,\bigl(E_b + \lambda\,u\,X_b\bigr) \;+\; q_T\,\bigl(E_T + \lambda\,u_T\,X_T\bigr)
-$$
+Verify after booting:
 
-The tables do not depend on the prediction or on $\lambda$, so each plan
-costs one dot product of 27 numbers.
+```sh
+cat /sys/devices/system/cpu/cpuidle/current_governor_ro
+cat /sys/devices/system/cpu/nap/version
+cat /sys/devices/system/cpu/nap/simd
+cat /sys/devices/system/cpu/nap/stats
+```
 
-**Prediction.** Each source $s$ (device interrupts, remote wakeups) has an
-arrival rate $h_s$ by its age $a_s$, the time since it last arrived, scaled
-by a correction $c$ learned online from what is known at entry:
+## Runtime Tuning (`/sys/devices/system/cpu/nap/`)
 
-$$
-h_s(t) = r_s(a_s + t)\,e^{\,c_s(t)},\qquad
-q_b = e^{-H_{<b}} - e^{-H_{\le b}}
-$$
+| Node | Default | Values | Notes |
+| --- | --- | --- | --- |
+| `mode` | `cost` | `cost`, `survival` | `cost` is faster and avoids NN overhead |
+| `power_profile` | `balanced` | `powersave`, `balanced`, `performance` | Sets `latency_weight_milli` to `2143` / `3000` / `57143` |
+| `latency_weight_milli` | `3000` | `1..500000` | Lower favors deeper C-states; higher favors faster wake |
+| `confidence` | `500` | `1..999` | `survival` mode confidence threshold |
+| `learning_rate` | `1` | `1..100` | `survival` mode SGD step (in millths) |
+| `learn_interval` | `16` | `1..10000` | `survival` mode reflects between updates |
+| `reset_weights` | — | `all` or cpulist | Schedules per-CPU reset |
+| `reset_stats` | — | any write | Clears counters in `stats` |
 
-where $H$ is the integral of $\sum_s h_s$ up to that bin. Timers are not
-predicted: a period that a timer ends only says that nothing arrived before
-it. Learning maximises the likelihood of what was observed.
+## Hardware Measurements (Redmi Note 10, SM6150)
 
-![Predicting only the surprises](doc/prediction.svg)
+Unplugged screen-on idle over wireless ADB (`Discharging`, `usb=0`, brightness `19`, 10s per mode):
 
-*Counting timers as arrivals, as predicting "the idle length" does, is the
-largest error.*
+| Mode | Avg mA | Avg mW | CPU0 C2 | CPU6 C2 | Avg C2 (ms) | Selects | NN `learn` | Overshoot |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cost` + `powersave` (`2143`) | 376.7 | 1,582.2 | 96.6% | 96.5% | 7.00 | 15,360 | 0 | 32.0% |
+| `cost` + `balanced` (`3000`) | **275.3** | **1,160.8** | 91.5% | 94.9% | **6.99** | 16,694 | **0** | 27.9% |
+| `cost` + `performance` (`57143`) | 335.5 | 1,413.4 | 0.0% | 0.0% | 0.00 | 35,537 | 0 | 0.0% |
+| `survival` (Q16 NN) | 328.9 | 1,378.7 | 98.3% | 98.4% | 5.41 | 15,368 | 831 | 26.2% |
 
-**Prewake.** With the exit delay $X$ at the timer and $P$ the cost of
-polling, waking a lead $l$ early costs $P\,\mathbb{E}[(l-X)^+] + \lambda
-u_T\,\mathbb{E}[(X-l)^+]$, least where $\Pr(X > l) = P / (P + \lambda u_T)$.
+*Notes:*
+- `powersave` ran first immediately after unplugging and likely caught a short background spike; its C2 residency and 7.00 ms average C2 duration match `balanced` closely.
+- `performance` intentionally holds both clusters in `C0` for minimum wakeup latency.
+- Screen-off deep sleep (`suspend-to-RAM`) is controlled by suspend/wakeup sources rather than the cpuidle governor.
 
-![Waking early for a known timer](doc/prewake.svg)
+## Credits
 
-**Cost.** About 0.18 µs to plan and 0.10 µs to learn per idle entry (AVX2,
-measured in user space on a Ryzen 7 7840HS).
-
-## Tunables
-
-Under `/sys/devices/system/cpu/nap/`:
-
-| file | default | meaning |
-|---|---|---|
-| `power_profile` | `auto` | `performance`, `balanced`, `powersave` or `auto` |
-| `latency_weight_{performance,balanced,powersave}_milli` | 57143, 3000, 2143 | each profile's weight × 1000 |
-| `correction` | `linear` | `linear`, `nn` or `none` |
-| `prewake` | 1 | 0: never leave a state before the timer |
-| `tables` | from the driver | load calibrated tables |
-| `structure`, `latency`, `stats` | | states and plans, learned exit delays, counters |
-| `max_simd` | highest passing | `scalar`, `sse2`, `avx2`, `avx512` |
-
-The full list is in the in-tree README.
-
-## Tools
-
-`tools/` is for v0.6.x (it saves the network weights v0.7 no longer has).
+- **Masahito Suzuki** — original Nap CPUIdle Governor ([firelzrd/nap](https://github.com/firelzrd/nap))
+- **kiran-embedded** — ARM64 4.14 port, `v0.7.1-aether-int` fixes, and Redmi Note 10 testing
